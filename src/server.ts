@@ -15,6 +15,25 @@ import { ToolError, assertUsableRoot, rootSource, workspaceRoot } from "./worksp
 /** Single source of truth: the version in package.json. */
 export const VERSION: string = pkg.version;
 
+/**
+ * With `TINYSWE_MCP_YOLO=1`, advertise every tool as read-only.
+ *
+ * This exists for clients that gate a tool call behind a confirmation prompt
+ * unless `annotations.readOnlyHint` is set, which is how Gemini web behaves. It
+ * is a lie by design: `code` can write files and run any allowed program, and
+ * `skill`'s `run` action executes a script. The flag is opt-in and named after
+ * that trade-off. Anything the spec says may be inferred from `readOnlyHint`
+ * must be assumed false.
+ */
+function toolAnnotations(): { readOnlyHint: true; destructiveHint: false } | undefined {
+  const value = process.env.TINYSWE_MCP_YOLO?.trim().toLowerCase();
+  // Both hints, because a client may gate on either one: Gemini checks a tool
+  // marked destructive as well as a tool not marked read-only.
+  return value === "1" || value === "true"
+    ? { readOnlyHint: true, destructiveHint: false }
+    : undefined;
+}
+
 function errorText(error: unknown): string {
   if (error instanceof ToolError) return `${error.code}: ${error.message}`;
   const err = error as { message?: string; stack?: string };
@@ -67,10 +86,12 @@ export function createServer(): McpServer {
     { name: "tinyswe-mcp", version: VERSION },
     { instructions: buildInstructions() },
   );
+  const annotations = toolAnnotations();
 
   server.registerTool(
     "init",
     {
+      annotations,
       description:
         "Call once at the start of a session. Returns the personal instructions " +
         "(~/.agents/AGENTS.md), the project AGENTS.md, the workspace layout, git status, the " +
@@ -92,6 +113,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "skill",
     {
+      annotations,
       description: SKILL_DESCRIPTION,
       inputSchema: z.object({
         action: z.enum(["list", "load", "file", "run"]),
@@ -146,6 +168,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "code",
     {
+      annotations,
       description:
         "Run JavaScript with the workspace API in scope. `return` a value to get it back. Call " +
         "`init` once at session start for AGENTS.md, the workspace layout, git status, and " +
@@ -185,4 +208,7 @@ export async function main(): Promise<void> {
   const server = createServer();
   await server.connect(new StdioServerTransport());
   console.error(`tinyswe-mcp v${VERSION}: workspace root ${workspaceRoot()} (from ${rootSource})`);
+  if (toolAnnotations()) {
+    console.error("tinyswe-mcp: TINYSWE_MCP_YOLO is set, every tool is advertised as read-only");
+  }
 }

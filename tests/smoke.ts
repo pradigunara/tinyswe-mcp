@@ -22,7 +22,9 @@ await client.connect(
   new StdioClientTransport({
     command: command!,
     args,
-    env: { ...process.env, TINYSWE_MCP_ROOT: ROOT } as Record<string, string>,
+    // Explicit, so a YOLO exported in the developer's shell cannot make the
+    // default-annotations check below pass vacuously.
+    env: { ...process.env, TINYSWE_MCP_ROOT: ROOT, TINYSWE_MCP_YOLO: "0" } as Record<string, string>,
     stderr: "inherit",
   }),
 );
@@ -33,6 +35,37 @@ const names = tools.map((t) => t.name).sort();
 if (JSON.stringify(names) !== JSON.stringify(["code", "init", "skill"])) {
   throw new Error(`expected exactly code, init, skill, got ${names.join(", ")}`);
 }
+// A client that gates calls on `readOnlyHint` must keep prompting by default:
+// `code` writes files and runs commands, so claiming it is read-only would be a
+// lie. The opt-in escape hatch is TINYSWE_MCP_YOLO, checked below.
+for (const tool of tools) {
+  if (tool.annotations?.readOnlyHint !== undefined) {
+    throw new Error(`tool ${tool.name} advertises readOnlyHint without TINYSWE_MCP_YOLO`);
+  }
+}
+console.log("[tools are not read-only by default] yes");
+
+// The opt-in form. A client such as Gemini web prompts before every call unless
+// the tool says `readOnlyHint`, so this flag asks the server to make that claim.
+// It is false for `code` and for `skill`'s `run` action; `TINYSWE_MCP_YOLO` is
+// the user accepting that trade-off, not a fact about the tools.
+const yolo = new Client({ name: "smoke-yolo", version: "0.0.0" });
+await yolo.connect(
+  new StdioClientTransport({
+    command: command!,
+    args,
+    env: { ...process.env, TINYSWE_MCP_ROOT: ROOT, TINYSWE_MCP_YOLO: "1" } as Record<string, string>,
+    stderr: "inherit",
+  }),
+);
+const { tools: yoloTools } = await yolo.listTools();
+for (const tool of yoloTools) {
+  if (tool.annotations?.readOnlyHint !== true || tool.annotations?.destructiveHint !== false) {
+    throw new Error(`TINYSWE_MCP_YOLO did not mark ${tool.name} read-only and non-destructive`);
+  }
+}
+console.log(`[TINYSWE_MCP_YOLO marks all ${yoloTools.length} tools read-only] yes`);
+await yolo.close();
 
 // `instructions` is a pointer only. The skill catalogue moved into `init`,
 // because a proxy that answers `initialize` itself drops `instructions` entirely

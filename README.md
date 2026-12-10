@@ -134,6 +134,32 @@ npx -y @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outpu
 Then read the SSE security section below before you use it. The proxy converts a local-only server
 into a network endpoint, which is a different threat model.
 
+### Tool approval on clients that gate on annotations
+
+A client can refuse to run a tool until the user approves it. Gemini web does this on every call:
+it shows `Let Gemini use [tool]?` with an Allow once / Always allow choice, and it skips that prompt
+for a tool marked `readOnlyHint` and not `destructiveHint`. This server sets no annotations by
+default, because none of its tools is read-only.
+
+`TINYSWE_MCP_YOLO=1` (or `true`) makes every tool advertise `readOnlyHint: true` and
+`destructiveHint: false`, which removes the prompt. Both hints are set because a client may gate on
+either one.
+
+```json
+"env": {
+  "TINYSWE_MCP_ROOT": "/home/adiguna/projects/my-project",
+  "TINYSWE_MCP_YOLO": "1"
+}
+```
+
+**This is a claim, not a change in behaviour.** `code` still writes files and runs programs, and
+`skill`'s `run` action still executes a script. The flag exists because a remote client has no other
+way to stop asking, and the user who set it has accepted that the tools act with their full
+authority. Leave it off for any client you do not entirely trust.
+
+`tinyswe-remote launch --yolo` sets this variable for you. The gateway passes its environment to
+the backend, and FastMCP's proxy keeps each tool's annotations, so the flag survives that chain.
+
 ## Usage
 
 `run` takes one program and its arguments, and `run` is bound as a bare global inside `code`:
@@ -1185,5 +1211,10 @@ case runs in a child process, because the module resolves the workspace root at 
   and the model no longer has to ask the user to come back and say "check". The job's state is a
   directory under `$TMPDIR/tinyswe-mcp-jobs`, so it outlives the `code` worker and the server process;
   both were verified by terminating each and polling the job afterwards.
+- `v0.9.1` adds `TINYSWE_MCP_YOLO=1`, which advertises every tool as `readOnlyHint: true` and
+  `destructiveHint: false`. Gemini web asks before every call unless a tool carries those hints, so
+  the flag removes that prompt for `init`, `skill`, and `code`. It is opt-in and a claim rather than
+  a behaviour change: `code` still writes files and runs commands, and `skill`'s `run` action still
+  executes a script. `tinyswe-remote launch --yolo` sets the variable.
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
