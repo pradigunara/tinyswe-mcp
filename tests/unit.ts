@@ -557,6 +557,41 @@ console.log("\n== background jobs ==");
     JSON.stringify(output.result),
   );
 
+  // Large job logs (> 40 KB) are read via tail-seek without allocating the whole file.
+  const bigOut = await runCode(
+    `const j = run("bun -e \\"process.stdout.write('x'.repeat(60000) + 'TAIL_MARKER')\\"", { background: true }); return await job(j.id, { wait: 10 });`,
+  );
+  check(
+    "tail-seeks large job output and keeps the end",
+    (bigOut.result as { code?: number; output?: string })?.code === 0 &&
+      String((bigOut.result as { output?: string })?.output).includes("TAIL_MARKER"),
+    JSON.stringify(bigOut.result).slice(0, 200),
+  );
+
+  // job() lists workspace background jobs and job(id, { kill: true }) stops one.
+  const sleeper = await runCode(`return run("sleep 60", { background: true });`);
+  const sleeperId = (sleeper.result as { id: string }).id;
+  const listedJobs = await runCode(`return await job();`);
+  const entries = (listedJobs.result as Array<{ id: string; running: boolean; argv: string[] }>) ?? [];
+  check(
+    "job() lists background jobs including the running sleeper",
+    Array.isArray(entries) && entries.some((e) => e.id === sleeperId && e.running === true),
+    JSON.stringify(entries.slice(0, 3)),
+  );
+  const stopped = await runCode(`return await job(${JSON.stringify(sleeperId)}, { kill: true });`);
+  const stoppedState = stopped.result as { running?: boolean; code?: number | null };
+  check(
+    "job(id, { kill: true }) stops a running job",
+    stopped.ok && stoppedState?.running === false && stoppedState?.code !== null,
+    JSON.stringify(stopped.result),
+  );
+
+  // Private 0o700 workspace-scoped jobsRoot.
+  const { jobsRoot } = await import("../src/jobs.ts");
+  const { statSync } = await import("node:fs");
+  const jRoot = jobsRoot();
+  check("jobsRoot has private 0o700 permissions", (statSync(jRoot).mode & 0o777) === 0o700, jRoot);
+
   const failed = await runCode(
     `const j = await run("git rev-parse --verify nope", { background: true }); return await job(j.id, { wait: 10 });`,
   );

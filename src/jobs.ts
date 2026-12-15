@@ -1,25 +1,72 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { groupLeaderPrefix, mergeEnv, resolveArgv, stripAnsi, validateArgv } from "./command.ts";
-import { ToolError, clip, confine, relative } from "./workspace.ts";
+import { ToolError, clip, confine, relative, workspaceRoot } from "./workspace.ts";
 
 /**
- * Background jobs.
- *
- * The reason this exists is the client, not the server: a remote client caps a
- * tool call well below the time a build or a test suite needs (the browser
- * extension bridge stops at 30s), so a long command cannot be waited out inside
- * one call. It has to outlive the call, and then be polled.
- *
- * A job is a directory and nothing else: `out` (the log), `status` (written by
- * the launcher on exit), `meta.json` (what was asked). No table lives in this
- * process, so a job survives the `code` worker that started it and the server
- * that spawned the worker. Any later call, in any process, can read it.
+ * Ensure a private `0o700` directory owned by the current user and not a symlink.
+ * Prevents multi-user `/tmp` pre-creation or symlink hijacking.
  */
-const JOBS_ROOT = path.join(tmpdir(), "tinyswe-mcp-jobs");
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory()) {
+    throw new ToolError("NOT_A_DIRECTORY", `job directory is not a real directory: ${dir}`);
+  }
+  const uid = process.getuid?.();
+  if (uid !== undefined && stat.uid !== uid) {
+    throw new ToolError("BLOCKED", `job directory is not owned by current user: ${dir}`);
+  }
+  chmodSync(dir, 0o700);
+}
+
+/**
+ * Private, per-user, per-workspace job store.
+ *
+ * Uses `$XDG_RUNTIME_DIR/tinyswe-mcp-jobs/<hash>` when available (already a
+ * per-user `0o700` tmpfs on Linux) and falls back to `<tmpdir>/tinyswe-mcp-jobs-<uid>/<hash>`.
+ * Scoping by workspace root keeps concurrent sessions on different projects from
+ * seeing or interfering with each other's jobs.
+ */
+export function jobsRoot(): string {
+  const uid = process.getuid?.() ?? 0;
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  let parent: string;
+  if (xdg && existsSync(xdg)) {
+    try {
+      const st = lstatSync(xdg);
+      parent = st.isDirectory() && st.uid === uid
+        ? path.join(xdg, "tinyswe-mcp-jobs")
+        : path.join(tmpdir(), `tinyswe-mcp-jobs-${uid}`);
+    } catch {
+      parent = path.join(tmpdir(), `tinyswe-mcp-jobs-${uid}`);
+    }
+  } else {
+    parent = path.join(tmpdir(), `tinyswe-mcp-jobs-${uid}`);
+  }
+  ensurePrivateDir(parent);
+  const scope = createHash("sha256").update(workspaceRoot()).digest("hex").slice(0, 12);
+  const scoped = path.join(parent, scope);
+  ensurePrivateDir(scoped);
+  return scoped;
+}
 
 /**
  * Old jobs are removed when a new one starts rather than on a timer, because a
@@ -35,6 +82,7 @@ const MAX_AGE_MS = 12 * 60 * 60 * 1000;
  * that wants to wait longer says so; the wait is always clamped to the call.
  */
 const DEFAULT_WAIT = 30;
+const TAIL_BYTES = 40_000;
 
 export type JobHandle = { id: string; pid: number; running: true };
 
@@ -47,13 +95,29 @@ export type JobState = {
   ms: number;
 };
 
+export type JobSummary = {
+  id: string;
+  running: boolean;
+  code: number | null;
+  cwd: string;
+  argv: string[];
+  ms: number;
+};
+
+type JobMeta = {
+  argv?: string[];
+  cwd?: string;
+  started?: number;
+  pid?: number;
+};
+
 function jobDir(id: string): string {
   // The id comes from the model, so it is checked as a shape, not sanitised: it
   // must be one of ours, or the path is a traversal.
   if (!/^[0-9a-f]{16}$/.test(id)) {
     throw new ToolError("NOT_FOUND", `no such job: ${id}`);
   }
-  return path.join(JOBS_ROOT, id);
+  return path.join(jobsRoot(), id);
 }
 
 function readIfPresent(file: string): string {
@@ -64,16 +128,48 @@ function readIfPresent(file: string): string {
   }
 }
 
-function prune(): void {
+function readMeta(dir: string): JobMeta {
+  try {
+    return JSON.parse(readIfPresent(path.join(dir, "meta.json")) || "{}") as JobMeta;
+  } catch {
+    return {};
+  }
+}
+
+function readPgid(dir: string, meta: JobMeta): number | null {
+  const raw = readIfPresent(path.join(dir, "pid")).trim();
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  if (typeof meta.pid === "number" && Number.isInteger(meta.pid) && meta.pid > 0) return meta.pid;
+  return null;
+}
+
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "EPERM") return true;
+  }
+  try {
+    process.kill(pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+function prune(root: string): void {
   let entries: string[];
   try {
-    entries = readdirSync(JOBS_ROOT);
+    entries = readdirSync(root);
   } catch {
     return;
   }
   const cutoff = Date.now() - MAX_AGE_MS;
   for (const entry of entries) {
-    const dir = path.join(JOBS_ROOT, entry);
+    const dir = path.join(root, entry);
     try {
       // Only finished jobs are removed. A long build can outlive any age limit,
       // and deleting its directory would turn a running job into NOT_FOUND.
@@ -87,10 +183,40 @@ function prune(): void {
 
 /** The log is the only thing worth returning, and only its tail is useful. */
 function outputOf(dir: string): string {
-  const text = readIfPresent(path.join(dir, "out"));
-  // A build can write megabytes, and every poll would re-read all of it.
-  const tail = text.length > 40_000 ? text.slice(-40_000) : text;
-  return clip(stripAnsi(tail));
+  const file = path.join(dir, "out");
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch {
+    return "";
+  }
+  try {
+    // Seek to the tail rather than reading a multi-megabyte build log on every poll.
+    const size = fstatSync(fd).size;
+    if (size === 0) return "";
+    const start = Math.max(0, size - TAIL_BYTES);
+    const length = size - start;
+    const buffer = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    let slice = buffer.subarray(0, offset);
+    // Starting mid-file can land inside a multi-byte UTF-8 sequence; skip leading
+    // continuation bytes (10xxxxxx) so the first character is not U+FFFD.
+    if (start > 0) {
+      let skip = 0;
+      while (skip < slice.length && skip < 3 && (slice[skip]! & 0xc0) === 0x80) skip += 1;
+      if (skip > 0) slice = slice.subarray(skip);
+    }
+    return clip(stripAnsi(slice.toString("utf8")));
+  } catch {
+    return "";
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function snapshot(id: string, dir: string, started: number): JobState {
@@ -130,14 +256,16 @@ export function startBackground(
     throw new ToolError("NOT_A_DIRECTORY", `cwd is not a directory: ${options.cwd ?? "."}`);
   }
 
-  mkdirSync(JOBS_ROOT, { recursive: true });
-  prune();
+  const root = jobsRoot();
+  prune(root);
   const id = randomBytes(8).toString("hex");
-  const dir = path.join(JOBS_ROOT, id);
-  mkdirSync(dir, { recursive: true });
+  const dir = path.join(root, id);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const started = Date.now();
   writeFileSync(
     path.join(dir, "meta.json"),
-    JSON.stringify({ argv, cwd: relative(cwd), started: Date.now() }),
+    JSON.stringify({ argv, cwd: relative(cwd), started }),
+    { mode: 0o600 },
   );
 
   const launcher = path.join(import.meta.dir, "job.ts");
@@ -152,7 +280,118 @@ export function startBackground(
     stderr: "ignore",
   });
 
+  writeFileSync(
+    path.join(dir, "meta.json"),
+    JSON.stringify({ argv, cwd: relative(cwd), started, pid: proc.pid }),
+    { mode: 0o600 },
+  );
+
   return { id, pid: proc.pid, running: true };
+}
+
+/**
+ * List background jobs in this workspace, newest first.
+ */
+export function listJobs(): JobSummary[] {
+  const root = jobsRoot();
+  let entries: string[];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return [];
+  }
+  const items: Array<JobSummary & { started: number }> = [];
+  for (const id of entries) {
+    if (!/^[0-9a-f]{16}$/.test(id)) continue;
+    const dir = path.join(root, id);
+    const meta = readMeta(dir);
+    const started = meta.started ?? 0;
+    const status = readIfPresent(path.join(dir, "status"));
+    if (status) {
+      try {
+        const parsed = JSON.parse(status) as { code: number; ms: number };
+        items.push({
+          id,
+          running: false,
+          code: parsed.code,
+          cwd: meta.cwd ?? ".",
+          argv: meta.argv ?? [],
+          ms: parsed.ms,
+          started,
+        });
+        continue;
+      } catch {
+        // Fall through to running state if status is mid-write.
+      }
+    }
+    items.push({
+      id,
+      running: true,
+      code: null,
+      cwd: meta.cwd ?? ".",
+      argv: meta.argv ?? [],
+      ms: started ? Date.now() - started : 0,
+      started,
+    });
+  }
+  items.sort((a, b) => b.started - a.started);
+  return items.map(({ started: _s, ...summary }) => summary);
+}
+
+/**
+ * Stop a running background job (SIGTERM its process group, then SIGKILL if it
+ * does not exit within a short grace window) and return its final state.
+ */
+export async function killJob(id: string): Promise<JobState> {
+  const dir = jobDir(id);
+  if (!existsSync(dir)) throw new ToolError("NOT_FOUND", `no such job: ${id}`);
+
+  const meta = readMeta(dir);
+  const started = meta.started ?? Date.now();
+  const existing = snapshot(id, dir, started);
+  if (!existing.running) return existing;
+
+  const pgid = readPgid(dir, meta);
+  const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+    if (pgid === null) return;
+    try {
+      process.kill(-pgid, signal);
+    } catch {
+      try {
+        process.kill(pgid, signal);
+      } catch {
+        // Process already exited.
+      }
+    }
+  };
+
+  signalGroup("SIGTERM");
+  const graceDeadline = Date.now() + 1_500;
+  while (Date.now() < graceDeadline) {
+    const current = snapshot(id, dir, started);
+    if (!current.running) return current;
+    if (pgid !== null && !groupAlive(pgid)) break;
+    await Bun.sleep(50);
+  }
+
+  if (!existsSync(path.join(dir, "status"))) {
+    signalGroup("SIGKILL");
+    const killDeadline = Date.now() + 400;
+    while (Date.now() < killDeadline) {
+      if (existsSync(path.join(dir, "status"))) break;
+      if (pgid !== null && !groupAlive(pgid)) break;
+      await Bun.sleep(40);
+    }
+    if (!existsSync(path.join(dir, "status"))) {
+      writeFileSync(
+        path.join(dir, "status"),
+        JSON.stringify({ code: 137, ms: Date.now() - started }),
+        { mode: 0o600 },
+      );
+    }
+  }
+
+  return snapshot(id, dir, started);
 }
 
 /**
@@ -169,9 +408,7 @@ export async function readJob(
   const dir = jobDir(id);
   if (!existsSync(dir)) throw new ToolError("NOT_FOUND", `no such job: ${id}`);
 
-  const meta = JSON.parse(readIfPresent(path.join(dir, "meta.json")) || "{}") as {
-    started?: number;
-  };
+  const meta = readMeta(dir);
   const started = meta.started ?? Date.now();
 
   const requested = Math.max(0, waitSeconds ?? DEFAULT_WAIT);

@@ -3,7 +3,7 @@ import path from "node:path";
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT, runCommand } from "./command.ts";
 import { emit } from "./events.ts";
 import { discoverInstructions } from "./instructions.ts";
-import { startBackground, readJob } from "./jobs.ts";
+import { killJob, listJobs, readJob, startBackground } from "./jobs.ts";
 import { editFile, glob, grep, listDir, readFile, writeFile } from "./tools.ts";
 import { confine, workspaceRoot } from "./workspace.ts";
 
@@ -70,6 +70,7 @@ function summarise(tool: string, value: unknown): string {
         if (record.running === true) return "started";
         return record.timedOut ? `exit ${record.code} timeout` : `exit ${record.code}`;
       case "job":
+        if (Array.isArray(value)) return `${value.length} job${value.length === 1 ? "" : "s"}`;
         return record.running === true ? "running" : `exit ${record.code}`;
       default:
         return "";
@@ -304,8 +305,11 @@ export function createApi(remainingSeconds?: () => number, discovery?: Discovery
         input?: string;
       } = {},
     ) => timed("run", Array.isArray(command) ? command.join(" ") : command, () => run(command, options)),
-    job: (id: string, options: { wait?: number } = {}) =>
-      timed("job", id, () => readJob(id, options.wait, remainingSeconds?.())),
+    job: (id?: string, options: { wait?: number; kill?: boolean } = {}) => {
+      if (id === undefined) return timed("job", "list", async () => listJobs());
+      if (options.kill === true) return timed("job", `kill ${id}`, () => killJob(id));
+      return timed("job", id, () => readJob(id, options.wait, remainingSeconds?.()));
+    },
   };
 }
 
@@ -368,9 +372,11 @@ declare const tools: {
   /** background:true starts it in its own session and returns at once, outliving this call. */
   run(command: string | string[], o: { background: true; cwd?: string; env?: Record<string, string> }):
     { id: string; pid: number; running: true };
-  /** Waits up to \`wait\` seconds (default 30, never past this call) for a background job.
+  /** Lists workspace background jobs (newest first) when called with no arguments. */
+  job(): Promise<{ id: string; running: boolean; code: number | null; cwd: string; argv: string[]; ms: number }[]>;
+  /** Waits up to \`wait\` seconds (default 30, never past this call), or stops the job with kill:true.
    *  While it runs, code is null and output is what it has written so far. */
-  job(id: string, o?: { wait?: number }):
+  job(id: string, o?: { wait?: number; kill?: boolean }):
     Promise<{ id: string; running: boolean; code: number | null; output: string; ms: number }>;
 };
 

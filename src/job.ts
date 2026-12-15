@@ -23,16 +23,34 @@ const meta = JSON.parse(readFileSync(path.join(dir, "meta.json"), "utf8")) as {
 const started = meta.started ?? Date.now();
 const outFile = path.join(dir, "out");
 const statusFile = path.join(dir, "status");
+// Record this launcher's PID (the process group leader under setsid) so
+// `job(id, { kill: true })` can signal the exact process group.
+writeFileSync(path.join(dir, "pid"), String(process.pid));
+
 const fd = openSync(outFile, "a");
+let child: ReturnType<typeof Bun.spawn> | null = null;
+let killed = false;
+
+// Catch SIGTERM when the process group is signalled so we stay alive long enough
+// to reap the child and write `status`.
+process.on("SIGTERM", () => {
+  killed = true;
+  try {
+    child?.kill("SIGTERM");
+  } catch {
+    // Child may already have exited from the group signal.
+  }
+});
 
 try {
-  const proc = Bun.spawn({
+  child = Bun.spawn({
     cmd: argv,
     stdin: "ignore",
     stdout: fd,
     stderr: fd,
   });
-  const code = await proc.exited;
+  const exitCode = await child.exited;
+  const code = exitCode === 0 && killed ? 143 : exitCode;
   writeFileSync(statusFile, JSON.stringify({ code, ms: Date.now() - started }));
 } catch (error) {
   // A missing program must be readable as a result, not as a job that never
