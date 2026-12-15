@@ -1275,5 +1275,18 @@ case runs in a child process, because the module resolves the workspace root at 
   `TINYSWE_MCP_*`/`TINYSWE_EVENT_LOG`), live `agent_op` telemetry events, and optional manual-poll
   mode (`TINYSWE_MCP_AGENT_NO_POLL=1`). Also adds non-breaking `notifications/progress` heartbeats
   every 15s during long `code` calls whenever the client supplies `_meta.progressToken`.
+- `v0.12.0` is an agent-ergonomics and env-hygiene release: `code` accepts an optional
+  `inputs` map of raw strings (bound as bare global `inputs`) to eliminate nested JS/template
+  escaping when writing or editing files; `editFile` supports atomic multi-hunk arrays
+  (`editFile(path, [{ old, new, replaceAll? }])`), lists matching line numbers on
+  `AMBIGUOUS_MATCH`, adds a first-line anchor snippet on `NO_MATCH`, and `ToolError` output
+  includes the 1-based caller line (`NO_MATCH (code:3):`); `grep` adds `context`, `maxPerFile`,
+  and `filesOnly: true`, and skips common lockfiles by default unless `all: true` or an include
+  `glob`/file `path` is given; multi-line `clip()` reports the exact omitted line range (offset-
+  adjusted in `readFile`); read-only tools (`readFile`, `listDir`, `glob`, `grep`) follow
+  `node_modules/` symlinks into auto-detected Bun/pnpm/npm/Yarn cache directories while keeping
+  writes and arbitrary symlinks confined; and env vars are tidied under `TINYSWE_MCP_*`
+  (`TINYSWE_MCP_EVENT_LOG` with `TINYSWE_EVENT_LOG` fallback, and `TINYSWE_MCP_PROGRESS_INTERVAL`
+  in seconds).
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
