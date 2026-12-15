@@ -1,3 +1,5 @@
+import { clip } from "./workspace.ts";
+
 export type ResultFormat = "text" | "json";
 
 export type Rendered = {
@@ -75,7 +77,10 @@ function liftBlocks(value: unknown): Lifted {
         if (BLOCK_REF.test(node)) refForge = true;
         return node;
       }
-      if (FORGES_REF.test(node)) refForge = true;
+      // Only skip lifting THIS string when it contains a `<ref>` or `</ref>` tag.
+      // Leaving it inline in JSON keeps sibling strings liftable without risk of
+      // forging a block delimiter.
+      if (FORGES_REF.test(node)) return node;
       const id = `@@${blocks.length + 1}`;
       blocks.push({ id, text: node });
       // The body holds the prefixed form; the tag holds the bare id.
@@ -194,11 +199,71 @@ function tagAttributes(meta: FrameMeta, format: string): string {
  * each block ends. A bare delimiter line cannot express the end of a block,
  * because file content can contain that line verbatim.
  */
-function frame(meta: FrameMeta, format: string, body: string, blocks: Block[]): string {
-  const framed = `<code_return ${tagAttributes(meta, format)}>\n${body}\n</code_return>`;
-  if (!blocks.length) return framed;
-  const refs = blocks.map((block) => `<ref id="${block.id}">\n${block.text}\n</ref>`).join("\n");
-  return `${framed}\n${refs}`;
+/**
+ * Water-filling budget allocator: short blocks keep their full text, and the
+ * surplus is shared evenly among blocks that exceed their fair share.
+ */
+function allocateBudgets(lengths: number[], totalBudget: number): number[] {
+  const order = lengths.map((len, index) => ({ len, index })).sort((a, b) => a.len - b.len);
+  const caps = new Array<number>(lengths.length);
+  let remaining = Math.max(0, totalBudget);
+  let left = order.length;
+  for (const { len, index } of order) {
+    const share = Math.floor(remaining / left);
+    const allocated = Math.min(len, share);
+    caps[index] = allocated;
+    remaining -= allocated;
+    left -= 1;
+  }
+  return caps;
+}
+
+function frame(meta: FrameMeta, format: string, body: string, blocks: Block[], maxChars?: number): string {
+  const open = `<code_return ${tagAttributes(meta, format)}>\n`;
+  const close = `\n</code_return>`;
+  const render = (b: string, list: Block[]): string => {
+    const framed = `${open}${b}${close}`;
+    if (!list.length) return framed;
+    const refs = list.map((block) => `<ref id="${block.id}">\n${block.text}\n</ref>`).join("\n");
+    return `${framed}\n${refs}`;
+  };
+
+  const full = render(body, blocks);
+  if (maxChars === undefined || full.length <= maxChars) return full;
+
+  // Clip inside the frame and inside each `<ref>` block rather than slicing the
+  // rendered output in half, which would cut through XML tags and silently drop
+  // sibling blocks.
+  if (!blocks.length) {
+    const innerBudget = Math.max(40, maxChars - open.length - close.length - 40);
+    return render(clip(body, innerBudget), []);
+  }
+
+  const refWrappers = blocks.reduce(
+    (sum, block) => sum + `\n<ref id="${block.id}">\n\n</ref>`.length,
+    0,
+  );
+  const overhead = open.length + close.length + refWrappers;
+  const minRefBudget = blocks.length * 160;
+  let fittedBody = body;
+  if (overhead + body.length + minRefBudget > maxChars) {
+    const bodyCap = Math.max(200, Math.floor((maxChars - overhead) / 2) - 40);
+    if (body.length > bodyCap) fittedBody = clip(body, bodyCap);
+  }
+
+  const refBudget = Math.max(blocks.length * 80, maxChars - overhead - fittedBody.length);
+  const caps = allocateBudgets(
+    blocks.map((block) => block.text.length),
+    refBudget,
+  );
+  const fittedBlocks = blocks.map((block, index) => {
+    const cap = caps[index]!;
+    if (block.text.length <= cap) return block;
+    // Reserve room for clip's elision marker so total stays within budget.
+    return { id: block.id, text: clip(block.text, Math.max(40, cap - 40)) };
+  });
+
+  return render(fittedBody, fittedBlocks);
 }
 
 /**
@@ -229,29 +294,39 @@ function safeJson(value: unknown): string {
  * Pretty-printed JSON is never used, because the indentation buys a model
  * nothing and costs a character per level per line.
  */
-export function renderResult(value: unknown, meta: FrameMeta = {}): Rendered {
+export function renderResult(
+  value: unknown,
+  meta: FrameMeta = {},
+  options: { maxChars?: number } = {},
+): Rendered {
+  const maxChars = options.maxChars;
   const textResult = (text: string): Rendered =>
     // A value that would close the frame early is returned bare, since JSON does
     // not escape `<`. Everything else is framed, always.
     text.includes(FORGES_FRAME)
-      ? { text, format: "text", framed: false }
-      : { text: frame(meta, "text", text, []), format: "text", framed: true };
+      ? { text: maxChars === undefined ? text : clip(text, maxChars), format: "text", framed: false }
+      : { text: frame(meta, "text", text, [], maxChars), format: "text", framed: true };
 
   if (typeof value === "string") return textResult(value);
   if (value === undefined || value === null) return textResult("null");
   if (typeof value !== "object") return textResult(String(value));
 
   const { shaped, blocks, refForge, frameForge } = liftBlocks(value);
-  // Fall back to the escaped encoding rather than emit a reference that could be
-  // confused with literal text.
-  const target = refForge ? value : shaped;
-  const kept = refForge ? [] : blocks;
+  // Fall back to the escaped encoding when a literal matches the ref marker, or
+  // when framing is skipped (unframed JSON has nowhere to attach `<ref>` blocks).
+  const skipLifting = refForge || frameForge;
+  const target = skipLifting ? value : shaped;
+  const kept = skipLifting ? [] : blocks;
   // Tabulate after lifting, so a lifted cell is just the short `$ref::@@1`
   // string and the table stays one line per row.
   const json = safeJson(tabulate(target));
 
   return {
-    text: frameForge ? json : frame(meta, "json", json, kept),
+    text: frameForge
+      ? maxChars === undefined
+        ? json
+        : clip(json, maxChars)
+      : frame(meta, "json", json, kept, maxChars),
     format: "json",
     framed: !frameForge,
   };

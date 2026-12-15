@@ -1,6 +1,6 @@
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT } from "./command.ts";
 import { renderResult } from "./serialize.ts";
-import { ToolError, clip, workspaceRoot } from "./workspace.ts";
+import { DEFAULT_CLIP_LIMIT, ToolError, workspaceRoot } from "./workspace.ts";
 
 /**
  * The `code` timeout is the outer envelope for everything the call does, so it
@@ -137,13 +137,13 @@ export function formatCodeResult(result: CodeResult): string {
   const meta = { ok: result.ok, ms: result.ms, timedOut: result.timedOut };
 
   if (result.ok) {
-    parts.push(clip(renderResult(result.result, meta).text));
+    parts.push(renderResult(result.result, meta, { maxChars: DEFAULT_CLIP_LIMIT }).text);
   } else if (result.error) {
     const code = result.error.code ? `${result.error.code}: ` : "";
     const stack = result.error.stack && !result.error.code
       ? `\n${result.error.stack.split("\n").slice(1, 4).join("\n")}`
       : "";
-    parts.push(clip(renderResult(`${code}${result.error.message}${stack}`, meta).text));
+    parts.push(renderResult(`${code}${result.error.message}${stack}`, meta, { maxChars: DEFAULT_CLIP_LIMIT }).text);
   }
 
   // Instruction files come last, after the frame and its `<ref>` blocks. The

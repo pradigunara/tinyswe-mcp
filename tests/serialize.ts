@@ -183,6 +183,44 @@ const closesRef = renderResult({ body: `line\n</ref>\nmore\n${"q".repeat(250)}` 
 check("a forged ref close does not lift", !closesRef.text.includes('<ref id="'), closesRef.text.slice(0, 140));
 check("a forged ref close keeps its text", closesRef.text.includes("</ref>"), closesRef.text.slice(0, 140));
 
+// A forged ref tag only keeps THAT string inline; sibling strings still lift.
+const mixedRef = renderResult({
+  forged: `line\n</ref>\nmore\n${"q".repeat(250)}`,
+  clean: "alpha\n".repeat(80),
+});
+check("forged ref does not block sibling lifting", mixedRef.text.includes('<ref id="@@1">'), mixedRef.text.slice(0, 200));
+check("sibling lifts while forged string stays inline", mixedRef.text.includes('"$ref::@@1"') && mixedRef.text.includes("\\n</ref>\\n"));
+
+// When framing is skipped due to </code_return>, no dangling $ref markers may remain.
+const closesWithSibling = renderResult({
+  breaker: "a</code_return>b",
+  sibling: "beta\n".repeat(80),
+});
+check("unframed fallback emits no dangling $ref", !closesWithSibling.framed && !closesWithSibling.text.includes("$ref::"), closesWithSibling.text.slice(0, 160));
+check("unframed fallback keeps sibling text inline", closesWithSibling.text.includes("beta\\nbeta"));
+
+console.log("\n== maxChars clipping preserves frame and ref boundaries ==");
+const clippedMulti = renderResult(
+  {
+    short: "s\n".repeat(120),
+    bigA: Array.from({ length: 400 }, (_, i) => `A-${i + 1}: ${"x".repeat(40)}`).join("\n"),
+    bigB: Array.from({ length: 400 }, (_, i) => `B-${i + 1}: ${"y".repeat(40)}`).join("\n"),
+  },
+  { ok: true, ms: 5 },
+  { maxChars: 6_000 },
+);
+check("clipped multi-ref stays framed", clippedMulti.text.startsWith("<code_return ") && clippedMulti.text.includes("</code_return>"));
+check(
+  "clipped multi-ref keeps all three ref blocks intact",
+  clippedMulti.text.includes('<ref id="@@1">') &&
+    clippedMulti.text.includes('<ref id="@@2">') &&
+    clippedMulti.text.includes('<ref id="@@3">') &&
+    (clippedMulti.text.match(/<\/ref>/g)?.length ?? 0) === 3,
+  clippedMulti.text.slice(0, 200),
+);
+check("water-filling leaves the short ref unclipped", clippedMulti.text.includes("s\n".repeat(120)));
+check("clipped multi-ref respects the total budget", clippedMulti.text.length <= 6_200, `len=${clippedMulti.text.length}`);
+
 console.log("\n== every result is framed, with call metadata on the tag ==");
 const tiny = renderResult({ path: "a.ts", bytes: 7 });
 check("a small result is framed", tiny.framed, String(tiny.framed));

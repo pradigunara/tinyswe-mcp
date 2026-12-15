@@ -157,8 +157,10 @@ export function relative(p: string): string {
   return p === currentRoot ? "." : path.relative(currentRoot, p);
 }
 
+export const DEFAULT_CLIP_LIMIT = 30_000;
+
 /** Cap a string in the middle so both the start and the end survive. */
-export function clip(text: string, limit = 30_000): string {
+export function clip(text: string, limit = DEFAULT_CLIP_LIMIT): string {
   if (text.length <= limit) return text;
   const half = Math.floor(limit / 2);
   const elided = text.length - limit;
