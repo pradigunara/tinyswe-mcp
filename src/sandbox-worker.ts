@@ -7,7 +7,7 @@
  */
 import { createApi } from "./api.ts";
 import { configureEvents } from "./events.ts";
-import { configureRoot } from "./workspace.ts";
+import { ToolError, configureRoot } from "./workspace.ts";
 
 const MAX_LOG_CHARS = 20_000;
 /**
@@ -60,6 +60,43 @@ for (const level of ["log", "info", "warn", "error", "debug"] as const) {
   console[level] = (...args: unknown[]) => {
     record(level === "log" ? args : [`[${level}]`, ...args]);
   };
+}
+
+/**
+ * Find an unawaited Promise/thenable inside a return value.
+ *
+ * `AsyncFunction` awaits a top-level returned Promise, but a Promise nested
+ * inside an object or array slips past and `JSON.stringify` turns it into `{}`
+ * with `ok="true"`. Detecting it here turns a silent empty result into a clear
+ * error naming the exact field.
+ */
+function findUnawaitedPromise(
+  value: unknown,
+  trail = "result",
+  seen = new WeakSet<object>(),
+): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (value instanceof Promise || typeof (value as { then?: unknown }).then === "function") {
+    // Avoid an unhandled rejection in the worker if the caller forgot to await a failing call.
+    if (typeof (value as { then?: unknown }).then === "function") {
+      Promise.resolve(value).catch(() => {});
+    }
+    return trail;
+  }
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const found = findUnawaitedPromise(value[i], `${trail}[${i}]`, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    const found = findUnawaitedPromise(item, `${trail}.${key}`, seen);
+    if (found) return found;
+  }
+  return null;
 }
 
 /** Make a return value safe to structured-clone; fall back to a string form. */
@@ -118,6 +155,14 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
     // poll that follows is `await job(id, {wait: 20})`.
     const fn = new AsyncFunction("tools", "run", "job", code);
     const result = await fn(api, api.run, api.job);
+    const unawaited = findUnawaitedPromise(result);
+    if (unawaited) {
+      throw new ToolError(
+        "BAD_ARGUMENT",
+        `unawaited Promise in return value at ${unawaited}. ` +
+          "Foreground run() and job() are async; use await or Promise.all(...).",
+      );
+    }
     scope.postMessage({
       ok: true,
       result: safeValue(result),

@@ -353,6 +353,23 @@ check("composes run inside a loop", composedRun.ok && Array.isArray(composedRun.
 const thrown = await runCode(`throw new Error("boom");`);
 check("reports thrown errors", !thrown.ok && thrown.error?.message === "boom", JSON.stringify(thrown.error));
 
+const unawaitedObj = await runCode(`return { status: run("echo hi") };`);
+check(
+  "rejects unawaited Promise in returned object instead of silently returning {}",
+  !unawaitedObj.ok &&
+    unawaitedObj.error?.code === "BAD_ARGUMENT" &&
+    unawaitedObj.error.message.includes("result.status"),
+  JSON.stringify(unawaitedObj),
+);
+const unawaitedArr = await runCode(`return [run("echo hi")];`);
+check(
+  "rejects unawaited Promise in returned array",
+  !unawaitedArr.ok &&
+    unawaitedArr.error?.code === "BAD_ARGUMENT" &&
+    unawaitedArr.error.message.includes("result[0]"),
+  JSON.stringify(unawaitedArr),
+);
+
 const escaped = await runCode(`
   const { execSync } = await import("node:child_process");
   return execSync("id -un").toString().trim();
@@ -519,6 +536,7 @@ console.log("\n== background jobs ==");
     check(`job documents its "${key}" field`, API_DOC.includes(key), "missing from description");
   }
   check("documents the background option", API_DOC.includes("background: true"));
+  check("documents foreground run and job as async Promises", API_DOC.includes("Promise<{ code: number") && API_DOC.includes("Promise<{ id: string"));
   check("tells the model never to ask the user to check", API_DOC.includes("Never ask the user to check"));
 }
 

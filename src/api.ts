@@ -344,14 +344,14 @@ declare const tools: {
   /** One command, no shell: no pipes, chaining, redirection, or globbing. Use cwd, not cd.
    *  timeout is seconds, capped by the time left in this call. */
   run(command: string, o?: { cwd?: string; timeout?: number; raw?: boolean }):
-    { code: number; output: string; timedOut: boolean; cwd: string; ms: number; argv: string[] };
+    Promise<{ code: number; output: string; timedOut: boolean; cwd: string; ms: number; argv: string[] }>;
   /** background:true starts it in its own session and returns at once, outliving this call. */
   run(command: string, o: { background: true; cwd?: string }):
     { id: string; pid: number; running: true };
   /** Waits up to \`wait\` seconds (default 30, never past this call) for a background job.
    *  While it runs, code is null and output is what it has written so far. */
   job(id: string, o?: { wait?: number }):
-    { id: string; running: boolean; code: number | null; output: string; ms: number };
+    Promise<{ id: string; running: boolean; code: number | null; output: string; ms: number }>;
 };
 
 truncated: partial result. ignored: .gitignore was applied.
