@@ -325,12 +325,14 @@ return await job(job.id, { wait: 30 });
 
 While it runs, `running` is `true`, `code` is `null`, and `output` is the tail of what it has written
 so far. The wait never runs past the end of the current call, so a short poll is safe. If the job is
-still running when the call returns, poll it again in the next call: the state is a directory under
-`$TMPDIR/tinyswe-mcp-jobs`, not memory in the server, so any later call reads it.
+still running when the call returns, poll it again in the next call: the state lives in a private
+`0700` per-workspace directory under `$XDG_RUNTIME_DIR/tinyswe-mcp-jobs` (or
+`$TMPDIR/tinyswe-mcp-jobs-<uid>`), not memory in the server, so any later call reads it.
 
 Three things do not apply to a background job: `timeout` (there is no call to cap it), rtk filtering,
 and `timedOut` on the result. The exit code is in `code`, and `127` means the program was not found.
-To stop one, `run("kill " + job.pid)`.
+Call `await job()` with no arguments to list workspace jobs, or `await job(id, { kill: true })` to
+stop one.
 
 
 A trivial command costs one line. These are rejected, with an error that names the operator:
@@ -1216,5 +1218,19 @@ case runs in a child process, because the module resolves the workspace root at 
   the flag removes that prompt for `init`, `skill`, and `code`. It is opt-in and a claim rather than
   a behaviour change: `code` still writes files and runs commands, and `skill`'s `run` action still
   executes a script. `tinyswe-remote launch --yolo` sets the variable.
+- `v0.10.0` is an agent-ergonomics release across serialization, `run`, `job`, and file tools:
+  clipping now stays inside `<code_return>` and water-fills per `<ref>` block instead of slicing XML
+  tags in half, and a `<ref>` tag inside one string no longer cancels lifting for sibling strings;
+  `API_DOC` types foreground `run` and `job` as `Promise<...>` and returning an unawaited Promise
+  throws `BAD_ARGUMENT` instead of serializing to `{}`; `run` accepts pre-split `string[]` argv,
+  per-command `env`, stdin `input`, and `\"`/`\\` escapes inside double quotes; `job()` lists
+  workspace jobs, `job(id, { kill: true })` stops a job's process group, logs are read via 40 KB
+  tail-seek, and job storage moves to a private `0700` per-workspace directory under
+  `$XDG_RUNTIME_DIR/tinyswe-mcp-jobs` (fallback `$TMPDIR/tinyswe-mcp-jobs-<uid>`); `editFile` returns
+  `startLine`/`endLine` and hints on CRLF or whitespace/indentation drift on `NO_MATCH`; `glob` and
+  `grep` agree outside a git repo and delegate nested repos in multi-repo workspaces to
+  `git ls-files`; and `TINYSWE_MCP_NO_NARRATE=1` opts out of the ellipsis narration rule. **Behaviour
+  change:** `readFile` now returns unnumbered content by default so `code` callers can parse it
+  directly; pass `{ numbered: true }` for line numbers.
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
