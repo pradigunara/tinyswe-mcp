@@ -117,6 +117,17 @@ function readEvents(path: string): Array<Record<string, unknown>> {
   check("the failure names its code", failed?.detail === "NOT_FOUND", String(failed?.detail));
 }
 
+// --- 2b. Primary TINYSWE_MCP_EVENT_LOG env var works (alongside legacy TINYSWE_EVENT_LOG) ---
+{
+  const log = join(ROOT, "events-mcp-prefixed.jsonl");
+  delete process.env.TINYSWE_EVENT_LOG;
+  process.env.TINYSWE_MCP_EVENT_LOG = log;
+
+  const result = await runCode(`return tools.grep("alpha", { glob: "*.txt", filesOnly: true });`);
+  check("TINYSWE_MCP_EVENT_LOG records events", result.ok && readEvents(log).some((e) => e.tool === "grep" && e.detail === "1 files"), JSON.stringify(result));
+  delete process.env.TINYSWE_MCP_EVENT_LOG;
+}
+
 // --- 3. Unconfigured means silent, not broken ---
 {
   delete process.env.TINYSWE_EVENT_LOG;

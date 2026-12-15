@@ -121,8 +121,76 @@ export function configureRoot(dir: string): void {
   currentRoot = realpathSync(path.resolve(dir));
 }
 
+function insideDir(candidate: string, dir: string): boolean {
+  return candidate === dir || candidate.startsWith(dir + path.sep);
+}
+
 function insideRoot(candidate: string): boolean {
-  return candidate === currentRoot || candidate.startsWith(currentRoot + path.sep);
+  return insideDir(candidate, currentRoot);
+}
+
+/**
+ * Auto-populated package-manager cache directories allowed as read-only symlink
+ * targets when traversed through a `node_modules/` path inside the workspace.
+ *
+ * Bun, pnpm, npm, and Yarn commonly symlink installed packages out of
+ * `node_modules/` into user-level global caches. Allowing read-only inspection
+ * of those links avoids breaking `readFile`/`listDir`/`glob`/`grep` on installed
+ * dependencies while keeping write tools and arbitrary symlinks strictly confined.
+ */
+function packageCacheRoots(): string[] {
+  const home = homedir();
+  const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(home, ".local", "share");
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim() || path.join(home, ".cache");
+  const bunInstall = process.env.BUN_INSTALL?.trim() || path.join(home, ".bun");
+
+  const candidates = [
+    process.env.BUN_INSTALL_CACHE_DIR?.trim(),
+    path.join(bunInstall, "install", "cache"),
+    process.env.PNPM_STORE_PATH?.trim(),
+    process.env.PNPM_HOME?.trim(),
+    path.join(xdgData, "pnpm", "store"),
+    path.join(xdgCache, "pnpm"),
+    path.join(home, ".pnpm-store"),
+    process.env.NPM_CONFIG_CACHE?.trim(),
+    path.join(home, ".npm"),
+    path.join(xdgCache, "yarn"),
+    path.join(home, ".yarn"),
+  ];
+
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      const resolved = realpathSync(path.resolve(dir));
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        roots.push(resolved);
+      }
+    } catch {
+      // Cache directory does not exist on this machine.
+    }
+  }
+  return roots;
+}
+
+function hasNodeModulesSegment(logicalAbsolute: string): boolean {
+  if (!insideRoot(logicalAbsolute)) return false;
+  const rel = path.relative(currentRoot, logicalAbsolute);
+  return rel.split(path.sep).includes("node_modules");
+}
+
+function resolveReal(absolute: string): string {
+  let probe = absolute;
+  while (!existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const realProbe = realpathSync(probe);
+  const remainder = path.relative(probe, absolute);
+  return remainder ? path.join(realProbe, remainder) : realProbe;
 }
 
 /**
@@ -135,22 +203,34 @@ function insideRoot(candidate: string): boolean {
  */
 export function confine(input: string): string {
   const absolute = path.resolve(currentRoot, input);
-
-  let probe = absolute;
-  while (!existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-
-  const realProbe = realpathSync(probe);
-  const remainder = path.relative(probe, absolute);
-  const resolved = remainder ? path.join(realProbe, remainder) : realProbe;
-
+  const resolved = resolveReal(absolute);
   if (!insideRoot(resolved)) {
     throw new ToolError("ESCAPES_ROOT", `path escapes workspace root ${currentRoot}: ${input}`);
   }
   return resolved;
+}
+
+/**
+ * Resolve a path for read-only tools (`readFile`, `listDir`, `glob`, `grep`).
+ *
+ * Identical to `confine()`, except symlinks under `node_modules/` that resolve
+ * into an auto-detected package-manager cache directory are permitted read-only.
+ * `display` keeps the workspace-relative logical path so returned paths stay
+ * directly usable in follow-up calls.
+ */
+export function confineRead(input: string): { path: string; display: string } {
+  const absolute = path.resolve(currentRoot, input);
+  const resolved = resolveReal(absolute);
+  if (insideRoot(resolved)) {
+    return { path: resolved, display: relative(resolved) };
+  }
+  if (
+    hasNodeModulesSegment(absolute) &&
+    packageCacheRoots().some((cacheRoot) => insideDir(resolved, cacheRoot))
+  ) {
+    return { path: resolved, display: relative(absolute) };
+  }
+  throw new ToolError("ESCAPES_ROOT", `path escapes workspace root ${currentRoot}: ${input}`);
 }
 
 export function relative(p: string): string {
@@ -160,9 +240,24 @@ export function relative(p: string): string {
 export const DEFAULT_CLIP_LIMIT = 30_000;
 
 /** Cap a string in the middle so both the start and the end survive. */
-export function clip(text: string, limit = DEFAULT_CLIP_LIMIT): string {
+export function clip(text: string, limit = DEFAULT_CLIP_LIMIT, startLine = 1): string {
   if (text.length <= limit) return text;
   const half = Math.floor(limit / 2);
+  const head = text.slice(0, half);
+  const middle = text.slice(half, text.length - half);
+  const tail = text.slice(-half);
   const elided = text.length - limit;
-  return `${text.slice(0, half)}\n\n... [${elided} chars elided] ...\n\n${text.slice(-half)}`;
+
+  // For multi-line text, report the exact omitted line range so a follow-up
+  // readFile({ offset, limit }) lands directly on the missing slice.
+  if (middle.includes("\n")) {
+    const headNewlines = head.split("\n").length - 1;
+    const middleNewlines = middle.split("\n").length - 1;
+    const totalLines = headNewlines + middleNewlines + tail.split("\n").length;
+    const omittedStart = startLine + headNewlines;
+    const omittedEnd = startLine + headNewlines + middleNewlines;
+    return `${head}\n\n... [${elided} chars elided, lines ${omittedStart}-${omittedEnd} of ${startLine + totalLines - 1}] ...\n\n${tail}`;
+  }
+
+  return `${head}\n\n... [${elided} chars elided] ...\n\n${tail}`;
 }

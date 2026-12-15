@@ -60,7 +60,7 @@ async function expectThrow(label: string, fn: () => unknown | Promise<unknown>, 
 
 console.log("\n== agent discovery & API_DOC ==");
 check("auto-enables pi by default when on PATH", agentStatus().active && agentStatus().backend === "pi");
-check("API_DOC exposes agent when active", buildApiDoc().includes("agent: {") && buildApiDoc().includes("`agent` are also bare globals"));
+check("API_DOC exposes agent when active", buildApiDoc().includes("agent: {") && buildApiDoc().includes("`agent`, and `inputs` are also bare globals"));
 check("API_DOC documents default 120s wait", buildApiDoc().includes("default 120") && agentStatus().defaultWait === 120);
 process.env.TINYSWE_MCP_AGENT_WAIT = "25";
 check("TINYSWE_MCP_AGENT_WAIT overrides default wait in status and API_DOC", agentStatus().defaultWait === 25 && buildApiDoc().includes("default 25"));

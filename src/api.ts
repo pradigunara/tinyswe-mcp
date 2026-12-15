@@ -6,7 +6,7 @@ import { DEFAULT_TIMEOUT, MAX_TIMEOUT, runCommand } from "./command.ts";
 import { emit } from "./events.ts";
 import { discoverInstructions } from "./instructions.ts";
 import { killJob, listJobs, readJob, startBackground } from "./jobs.ts";
-import { editFile, glob, grep, listDir, readFile, writeFile } from "./tools.ts";
+import { editFile, glob, grep, listDir, readFile, writeFile, type EditHunk, type GrepOptions } from "./tools.ts";
 import { confine, workspaceRoot } from "./workspace.ts";
 
 /** Keep one event line short; the UI truncates further to fit its column. */
@@ -64,6 +64,7 @@ function summarise(tool: string, value: unknown): string {
       case "glob":
         return count(record.paths, "paths", record.truncated);
       case "grep":
+        if (Array.isArray(record.paths)) return count(record.paths, "files", record.truncated);
         return count(record.matches, "hits", record.truncated);
       case "run":
         // A background start has no exit code yet. Reading `code` anyway would
@@ -288,15 +289,18 @@ export function createApi(
     },
     editFile: (
       input: string,
-      oldString: string,
-      newString: string,
+      oldOrEdits: string | EditHunk[],
+      newString?: string,
       options: { replaceAll?: boolean } = {},
     ) => {
       forgetIfInstruction(input);
       return timed(
         "editFile",
         input,
-        () => editFile(input, oldString, newString, options),
+        () =>
+          Array.isArray(oldOrEdits)
+            ? editFile(input, oldOrEdits)
+            : editFile(input, oldOrEdits, newString as string, options),
         discovery,
         dirOf(input),
       );
@@ -305,7 +309,7 @@ export function createApi(
       timed("listDir", input, () => listDir(input), discovery, asDir(input)),
     glob: (pattern: string, options: { path?: string } = {}) =>
       timed("glob", pattern, () => glob(pattern, options), discovery, asDir(options.path)),
-    grep: (pattern: string, options: Parameters<typeof grep>[1] = {}) =>
+    grep: (pattern: string, options: GrepOptions = {}) =>
       timed("grep", pattern, () => grep(pattern, options), discovery, asDir(options.path)),
     // `run` deliberately does not discover. It is a shell command, and the path
     // it touches is only knowable from its arguments; guessing there would fire
@@ -404,8 +408,8 @@ export function buildApiDoc(includeAgent?: boolean): string {
   const status = agentStatus();
   const withAgent = includeAgent ?? status.active;
   const globalsLine = withAgent
-    ? "Paths are relative to the workspace root. `run`, `job`, and `agent` are also bare globals."
-    : "Paths are relative to the workspace root. `run` and `job` are also bare globals.";
+    ? "Paths are relative to the workspace root. `run`, `job`, `agent`, and `inputs` are also bare globals."
+    : "Paths are relative to the workspace root. `run`, `job`, and `inputs` are also bare globals.";
 
   return `${globalsLine}
 
@@ -422,17 +426,23 @@ declare const tools: {
   listDir(path?: string):
     { path: string; entries: { name: string; type: "dir" | "file"; size?: number }[]; truncated: boolean };
   writeFile(path: string, content: string): { path: string; bytes: number };
+  /** Single edit, or atomic multi-edit array (validates all hunks before writing once). */
   editFile(path: string, old: string, new: string, o?: { replaceAll?: boolean }):
+    { path: string; replaced: number; startLine: number; endLine: number };
+  editFile(path: string, edits: { old: string; new: string; replaceAll?: boolean }[]):
     { path: string; replaced: number; startLine: number; endLine: number };
   /** Standard glob: "*a*" is top level only, "**/*a*" is recursive. hint appears when the
    *  result is empty but a recursive pattern would match. all:true searches ignored files. */
   glob(pattern: string, o?: { path?: string; all?: boolean }):
     { paths: string[]; truncated: boolean; ignored: boolean; hint?: string };
   /** Smart case: all-lowercase matches any case, any uppercase is exact; ignoreCase forces it.
-   *  glob follows rg -g, so "*a*" matches the name at any depth, unlike glob above; it takes an
-   *  array, and a leading "!" excludes. */
-  grep(pattern: string, o?: { path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean }):
-    { matches: { path: string; line: number; text: string }[]; truncated: boolean; ignored: boolean };
+   *  glob follows rg -g (e.g. "*.ts", "!*.lock"). Skips lockfiles by default unless all:true or
+   *  an include glob/file path is given. context (0-10) adds before/after arrays; maxPerFile caps
+   *  hits per file; filesOnly:true returns matching paths only. */
+  grep(pattern: string, o?: { path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean; context?: number; maxPerFile?: number }):
+    { matches: { path: string; line: number; text: string; before?: string[]; after?: string[] }[]; truncated: boolean; ignored: boolean };
+  grep(pattern: string, o: { filesOnly: true; path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean }):
+    { paths: string[]; truncated: boolean; ignored: boolean };
   /** One command, no shell: no pipes, chaining, redirection, or globbing. Pass string[] to
    *  skip quoting. Use cwd (not cd), env for per-command vars, input for stdin.
    *  timeout is seconds, capped by the time left in this call. */

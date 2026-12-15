@@ -242,7 +242,8 @@ the description, so a shape change cannot rot the text silently.
 
 ### Activity events for a viewer
 
-Set `TINYSWE_EVENT_LOG` to a file path and every tool call inside `code` appends one JSON line:
+Set `TINYSWE_MCP_EVENT_LOG` (legacy alias `TINYSWE_EVENT_LOG`) to a file path and every tool call
+inside `code` appends one JSON line:
 
 ```json
 {"t":"op","tool":"grep","target":"TODO","ms":8,"ok":true,"detail":"25 hits"}
@@ -359,7 +360,8 @@ output continuously into an atomic `state.json`, and emits live `agent_op` event
 - **Manual polling:** set `TINYSWE_MCP_AGENT_NO_POLL=1` to instruct the calling model not to poll
   `agent.wait()` in a loop when `agent.run()` returns `running: true`, letting the user ask to check.
 - **Progress heartbeats:** when a client passes `_meta.progressToken` on `tools/call`, long `code`
-  calls emit periodic `notifications/progress` heartbeats (every 15s, best-effort).
+  calls emit periodic `notifications/progress` heartbeats (every `15`s by default; set
+  `TINYSWE_MCP_PROGRESS_INTERVAL` in seconds, or `0` to disable).
 - **Guardrails:** `--no-mcp` prevents MCP recursion, `TINYSWE_MCP_*` and `TINYSWE_EVENT_LOG` are
   stripped from the child environment, `TINYSWE_AGENT_DEPTH=1` blocks nested delegation, and
   `TINYSWE_MCP_AGENT_MODE=read` enforces read-only tools (`read,grep,find,ls`).

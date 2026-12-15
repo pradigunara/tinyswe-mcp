@@ -120,6 +120,7 @@ type Inbound = {
   budgetMs?: number;
   eventLog?: string;
   agentEnv?: AgentEnvSnapshot;
+  inputs?: Record<string, string>;
   /** Instruction files already delivered this session, so none repeat. */
   knownInstructions?: string[];
 };
@@ -153,10 +154,10 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
   const api = createApi(remainingSeconds, discovery, event.data?.eventLog);
 
   try {
-    // `run`, `job`, and (when active) `agent` are bound as bare globals as well
-    // as on `tools`, so a one-liner does not need the prefix.
-    const fn = new AsyncFunction("tools", "run", "job", "agent", code);
-    const result = await fn(api, api.run, api.job, api.agent);
+    // `run`, `job`, (when active) `agent`, and `inputs` are bound as bare globals.
+    const inputs: Record<string, string> = event.data?.inputs ? { ...event.data.inputs } : {};
+    const fn = new AsyncFunction("tools", "run", "job", "agent", "inputs", code);
+    const result = await fn(api, api.run, api.job, api.agent, inputs);
     const unawaited = findUnawaitedPromise(result);
     if (unawaited) {
       throw new ToolError(

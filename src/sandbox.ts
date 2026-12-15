@@ -52,7 +52,11 @@ function clampTimeout(timeout: number | undefined): number {
  * enforced by terminating the worker, which interrupts even a tight synchronous
  * loop (verified against Bun 1.4).
  */
-export async function runCode(code: string, timeoutSeconds?: number): Promise<CodeResult> {
+export async function runCode(
+  code: string,
+  timeoutSeconds?: number,
+  inputs?: Record<string, string>,
+): Promise<CodeResult> {
   if (!code.trim()) throw new ToolError("BAD_ARGUMENT", "code is empty");
 
   const timeoutMs = clampTimeout(timeoutSeconds) * 1000;
@@ -118,11 +122,24 @@ export async function runCode(code: string, timeoutSeconds?: number): Promise<Co
       code,
       root: workspaceRoot(),
       budgetMs: timeoutMs,
-      eventLog: process.env.TINYSWE_EVENT_LOG,
+      eventLog: process.env.TINYSWE_MCP_EVENT_LOG?.trim() || process.env.TINYSWE_EVENT_LOG?.trim() || undefined,
       agentEnv: snapshotAgentEnv(),
+      inputs,
       knownInstructions: [...deliveredInstructions],
     });
   });
+}
+
+/**
+ * Extract the 1-based line number inside the caller's `code` snippet from a
+ * Bun `AsyncFunction` stack frame (which adds 2 wrapper header lines).
+ */
+function extractCodeLine(stack: string | undefined): number | null {
+  if (!stack) return null;
+  const match = stack.match(/at (?:async )?\S+ \(file:\/\/[^\n)]*sandbox-worker\.ts:(\d+):\d+\)/);
+  if (!match) return null;
+  const line = Number.parseInt(match[1]!, 10) - 2;
+  return Number.isInteger(line) && line >= 1 ? line : null;
 }
 
 export function formatCodeResult(result: CodeResult): string {
@@ -141,7 +158,9 @@ export function formatCodeResult(result: CodeResult): string {
   if (result.ok) {
     parts.push(renderResult(result.result, meta, { maxChars: DEFAULT_CLIP_LIMIT }).text);
   } else if (result.error) {
-    const code = result.error.code ? `${result.error.code}: ` : "";
+    const codeLine = extractCodeLine(result.error.stack);
+    const loc = codeLine !== null ? ` (code:${codeLine})` : "";
+    const code = result.error.code ? `${result.error.code}${loc}: ` : "";
     const stack = result.error.stack && !result.error.code
       ? `\n${result.error.stack.split("\n").slice(1, 4).join("\n")}`
       : "";

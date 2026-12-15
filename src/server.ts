@@ -72,17 +72,20 @@ const SKILL_DESCRIPTION =
  * `TINYSWE_MCP_NO_NARRATE=1`.
  */
 /**
- * Periodic MCP progress heartbeat interval in milliseconds for long `code` calls.
+ * Periodic MCP progress heartbeat interval (from `TINYSWE_MCP_PROGRESS_INTERVAL`
+ * in seconds, default 15s; 0 disables).
  *
  * Notifications are emitted ONLY when the client supplies `_meta.progressToken`
  * on `tools/call`, and every send is best-effort so a client that ignores or
  * drops notifications is never disrupted.
  */
 function progressIntervalMs(): number {
-  const raw = process.env.TINYSWE_MCP_PROGRESS_INTERVAL_MS?.trim();
+  const raw = process.env.TINYSWE_MCP_PROGRESS_INTERVAL?.trim();
   if (!raw) return 15_000;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.max(50, Math.floor(parsed)) : 15_000;
+  if (!Number.isFinite(parsed)) return 15_000;
+  if (parsed <= 0) return 0;
+  return Math.max(50, Math.round(parsed * 1_000));
 }
 
 function narrateEnabled(): boolean {
@@ -214,6 +217,10 @@ export function createServer(): McpServer {
         code: z
           .string()
           .describe("JavaScript to run. Top-level await is allowed; use `return` to produce a result."),
+        inputs: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe("Raw string payloads bound as global `inputs` (avoids nested escaping in `code`)."),
         timeout: z
           .number()
           .int()
@@ -221,13 +228,14 @@ export function createServer(): McpServer {
           .describe(`Seconds before the worker is terminated (max ${MAX_CODE_TIMEOUT})`),
       }),
     },
-    async ({ code, timeout }, ctx) => {
+    async ({ code, inputs, timeout }, ctx) => {
       const progressToken = ctx.mcpReq._meta?.progressToken;
       const canNotify = typeof progressToken === "string" || typeof progressToken === "number";
       let timer: ReturnType<typeof setInterval> | undefined;
       let onAbort: (() => void) | undefined;
 
-      if (canNotify) {
+      const heartbeatMs = canNotify ? progressIntervalMs() : 0;
+      if (canNotify && heartbeatMs > 0) {
         const started = Date.now();
         let tick = 0;
         const stop = () => {
@@ -259,11 +267,11 @@ export function createServer(): McpServer {
           } catch {
             stop();
           }
-        }, progressIntervalMs());
+        }, heartbeatMs);
       }
 
       try {
-        return { content: [{ type: "text", text: formatCodeResult(await runCode(code, timeout)) }] };
+        return { content: [{ type: "text", text: formatCodeResult(await runCode(code, timeout, inputs)) }] };
       } catch (error) {
         return { content: [{ type: "text", text: errorText(error) }] };
       } finally {

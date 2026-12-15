@@ -478,6 +478,121 @@ const escaped = await runCode(`
 `);
 check("documents that sandbox is not a boundary", escaped.ok, "worker has host access by design");
 
+console.log("\n== agent ergonomics ==");
+// 1. inputs payload avoids nested escaping
+{
+  const tricky = "const s = `hello \"world\" ${1 + 1}`;\n";
+  const r = await runCode(
+    `tools.writeFile("from-input.ts", inputs.src); return tools.readFile("from-input.ts").content;`,
+    undefined,
+    { src: tricky },
+  );
+  check("code binds inputs as raw strings without escaping", r.ok && r.result === tricky, JSON.stringify(r));
+}
+
+// 2. Atomic batch editFile, AMBIGUOUS_MATCH line numbers, NO_MATCH anchor hint, ToolError code:line
+{
+  writeFileSync(`${ROOT}/multi.ts`, "const a = 1;\nconst dup = 0;\nconst b = 2;\nconst dup = 0;\nconst c = 3;\n");
+  const okBatch = editFile("multi.ts", [
+    { old: "const a = 1;", new: "const a = 10;" },
+    { old: "const c = 3;", new: "const c = 30;" },
+  ]);
+  check("atomic batch editFile applies all hunks", okBatch.replaced === 2 && okBatch.startLine === 1 && okBatch.endLine === 5, JSON.stringify(okBatch));
+
+  const beforeFail = readFile("multi.ts").content;
+  let batchErr = "";
+  try {
+    editFile("multi.ts", [
+      { old: "const a = 10;", new: "const a = 999;" },
+      { old: "const b = 2;\nconst MISSING = 9;", new: "const b = 20;" },
+    ]);
+  } catch (e) {
+    batchErr = e instanceof ToolError ? `${e.code}: ${e.message}` : String(e);
+  }
+  const afterFail = readFile("multi.ts").content;
+  check("failed batch editFile leaves file untouched on disk", beforeFail === afterFail);
+  check("failed batch editFile names failing hunk index and anchor line", batchErr.includes("edit[1]:") && batchErr.includes("first line matches at line 3"), batchErr);
+
+  let ambigErr = "";
+  try {
+    editFile("multi.ts", "const dup = 0;", "const dup = 1;");
+  } catch (e) {
+    ambigErr = e instanceof ToolError ? e.message : String(e);
+  }
+  check("AMBIGUOUS_MATCH lists matching line numbers", ambigErr.includes("lines 2, 4"), ambigErr);
+
+  const lineErr = await runCode(`const x = 1;\nconst y = 2;\ntools.editFile("multi.ts", "NO_SUCH_TEXT", "z");`);
+  const renderedErr = formatCodeResult(lineErr);
+  check("ToolError includes caller code line number", !lineErr.ok && renderedErr.includes("NO_MATCH (code:3):"), renderedErr);
+}
+
+// 3. Enhanced grep: context, maxPerFile, filesOnly, lockfile skip
+{
+  const gdir = `${ROOT}/grep-ergo`;
+  mkdirSync(gdir, { recursive: true });
+  writeFileSync(`${gdir}/src.ts`, "line1\nneedle alpha\nline3\nneedle beta\nline5\nneedle gamma\n");
+  writeFileSync(`${gdir}/other.ts`, "top\nneedle delta\nbottom\n");
+  writeFileSync(`${gdir}/uv.lock`, "needle lock1\nneedle lock2\n");
+
+  const def = grep("needle", { path: gdir });
+  check("grep skips lockfiles by default", def.ignored === true && !def.matches.some((m) => m.path.endsWith("uv.lock")), JSON.stringify(def.matches));
+
+  const withAll = grep("needle", { path: gdir, all: true });
+  check("grep all:true includes lockfiles", withAll.matches.some((m) => m.path.endsWith("uv.lock")), JSON.stringify(withAll.matches));
+
+  const withGlob = grep("needle", { path: gdir, glob: "*.lock" });
+  check("grep explicit include glob searches lockfiles", withGlob.matches.length === 2, JSON.stringify(withGlob.matches));
+
+  const ctx = grep("delta", { path: gdir, context: 1 });
+  check("grep context attaches before/after lines", ctx.matches[0]?.before?.[0] === "top" && ctx.matches[0]?.after?.[0] === "bottom", JSON.stringify(ctx.matches[0]));
+
+  const capped = grep("needle", { path: gdir, maxPerFile: 1 });
+  check("grep maxPerFile caps hits per file", capped.matches.length === 2, JSON.stringify(capped.matches));
+
+  const filesOnly = grep("needle", { path: gdir, filesOnly: true });
+  check("grep filesOnly returns matching paths only", filesOnly.paths.length === 2 && filesOnly.paths.every((p) => p.endsWith(".ts")), JSON.stringify(filesOnly));
+}
+
+// 4. Line-aware clip() with readFile offset
+{
+  const bigLines = Array.from({ length: 800 }, (_, i) => `line ${i + 1}: ${"x".repeat(60)}`).join("\n");
+  writeFileSync(`${ROOT}/big-clip.txt`, bigLines);
+  const clippedRead = readFile("big-clip.txt", { offset: 100, limit: 700 });
+  check("clipped multi-line readFile reports omitted line range", /chars elided, lines \d+-\d+ of \d+/.test(clippedRead.content), clippedRead.content.slice(14900, 15200));
+}
+
+// 5. Auto-populated read-only node_modules cache symlink exception
+{
+  const fakeCache = `${ROOT}-fake-bun-cache`;
+  rmSync(fakeCache, { recursive: true, force: true });
+  mkdirSync(`${fakeCache}/pkg-a`, { recursive: true });
+  writeFileSync(`${fakeCache}/pkg-a/index.d.ts`, "export declare const cachedType: string;\n");
+  mkdirSync(`${ROOT}/node_modules`, { recursive: true });
+  symlinkSync(`${fakeCache}/pkg-a`, `${ROOT}/node_modules/pkg-a`);
+  symlinkSync("/etc/passwd", `${ROOT}/node_modules/evil`);
+
+  const prevCacheEnv = process.env.BUN_INSTALL_CACHE_DIR;
+  process.env.BUN_INSTALL_CACHE_DIR = fakeCache;
+  try {
+    const r = readFile("node_modules/pkg-a/index.d.ts");
+    check("readFile follows node_modules symlink into package cache", r.path === "node_modules/pkg-a/index.d.ts" && r.content.includes("cachedType"), JSON.stringify(r));
+    const ls = listDir("node_modules/pkg-a");
+    check("listDir follows node_modules symlink into package cache", ls.path === "node_modules/pkg-a" && ls.entries.some((e) => e.name === "index.d.ts"), JSON.stringify(ls));
+    const gr = grep("cachedType", { path: "node_modules/pkg-a" });
+    check("grep follows node_modules symlink into package cache", gr.matches.length === 1 && gr.matches[0]!.path === "node_modules/pkg-a/index.d.ts", JSON.stringify(gr));
+    const gl = glob("*.d.ts", { path: "node_modules/pkg-a" });
+    check("glob follows node_modules symlink into package cache", gl.paths.includes("node_modules/pkg-a/index.d.ts"), JSON.stringify(gl));
+
+    await expectThrow("writeFile still blocks node_modules cache symlink", () => writeFile("node_modules/pkg-a/out.txt", "no"), "ESCAPES_ROOT");
+    await expectThrow("editFile still blocks node_modules cache symlink", () => editFile("node_modules/pkg-a/index.d.ts", "string", "number"), "ESCAPES_ROOT");
+    await expectThrow("readFile still blocks node_modules symlink outside caches", () => readFile("node_modules/evil"), "ESCAPES_ROOT");
+  } finally {
+    if (prevCacheEnv === undefined) delete process.env.BUN_INSTALL_CACHE_DIR;
+    else process.env.BUN_INSTALL_CACHE_DIR = prevCacheEnv;
+    rmSync(fakeCache, { recursive: true, force: true });
+  }
+}
+
 // --- Background jobs ---
 // A remote client caps a call below what a build needs (the browser extension
 // bridge stops at 30s), so a long command has to outlive the call and be polled.

@@ -149,7 +149,7 @@ await prog.connect(
     env: {
       ...process.env,
       TINYSWE_MCP_ROOT: ROOT,
-      TINYSWE_MCP_PROGRESS_INTERVAL_MS: "80",
+      TINYSWE_MCP_PROGRESS_INTERVAL: "0.08",
     } as Record<string, string>,
     stderr: "inherit",
   }),
@@ -254,6 +254,15 @@ async function call(name: string, toolArgs: Record<string, unknown>): Promise<st
 
 // A trivial command still needs only one line, through the bare global.
 await call("code", { code: `return (await run("echo over-stdio")).output.trim();` });
+
+// Raw string payloads via `inputs` avoid nested escaping inside `code`.
+const viaInputs = await call("code", {
+  code: `tools.writeFile("inputs-check.txt", inputs.body); return tools.readFile("inputs-check.txt").content;`,
+  inputs: { body: "raw `backticks` and \"quotes\"\nline 2" },
+});
+if (!viaInputs.includes("raw `backticks`")) {
+  throw new Error(`inputs payload did not round-trip: ${viaInputs}`);
+}
 
 // The case this exists for: a command that outlives one call. The job is started
 // in one `code` call, which returns immediately, and finished in a later one. A

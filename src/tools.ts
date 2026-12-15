@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
-import { ToolError, clip, confine, relative } from "./workspace.ts";
+import { DEFAULT_CLIP_LIMIT, ToolError, clip, confine, confineRead, relative } from "./workspace.ts";
 
 export const MAX_READ_LINES = 2_000;
 const MAX_LIST_ENTRIES = 500;
@@ -36,6 +36,26 @@ const ALWAYS_SKIP = new Set([".git"]);
  */
 const HEURISTIC_SKIP = new Set([...ALWAYS_SKIP, "node_modules", ".venv", "__pycache__", "dist", "build"]);
 
+/**
+ * Lockfiles skipped by `grep` by default unless `all: true`, an explicit include
+ * `glob`, or a direct file `path` is given. A single lockfile otherwise eats the
+ * 500-hit cap and crowds out real source matches.
+ */
+const LOCKFILES = new Set([
+  "uv.lock",
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "Cargo.lock",
+  "Gemfile.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Pipfile.lock",
+  "flake.lock",
+]);
+
 export type DirEntry = { name: string; type: "dir" | "file"; size?: number };
 /**
  * A grep match. The path field is `path`, not `file`, because every other tool
@@ -44,7 +64,13 @@ export type DirEntry = { name: string; type: "dir" | "file"; size?: number };
  * JSON renders as `null` with no error: `[...new Set(matches.map(m => m.path))]`
  * returned `[null]` instead of the files.
  */
-export type GrepHit = { path: string; line: number; text: string };
+export type GrepHit = {
+  path: string;
+  line: number;
+  text: string;
+  before?: string[];
+  after?: string[];
+};
 
 /** A file is treated as binary when its first 8 KiB contain a NUL byte. */
 const BINARY_SNIFF_BYTES = 8_192;
@@ -176,7 +202,7 @@ export function readFile(
   input: string,
   options: { offset?: number; limit?: number; numbered?: boolean } = {},
 ): { path: string; startLine: number; content: string; totalLines: number } {
-  const target = confine(input);
+  const { path: target, display } = confineRead(input);
   let stat;
   try {
     stat = statSync(target);
@@ -200,9 +226,9 @@ export function readFile(
       : slice.join("\n");
 
   return {
-    path: relative(target),
+    path: display,
     startLine: start,
-    content: slice.length ? clip(rendered) : `(no lines at offset ${start})`,
+    content: slice.length ? clip(rendered, DEFAULT_CLIP_LIMIT, start) : `(no lines at offset ${start})`,
     totalLines: lines.length,
   };
 }
@@ -221,13 +247,33 @@ export function writeFile(input: string, content: string): { path: string; bytes
   return { path: relative(target), bytes: Buffer.byteLength(content, "utf8") };
 }
 
-/** Produce a targeted hint when an exact `editFile` match misses due to line endings or whitespace. */
+export type EditHunk = { old: string; new: string; replaceAll?: boolean };
+export type EditResult = { path: string; replaced: number; startLine: number; endLine: number };
+
+function occurrenceLines(text: string, needle: string, maxLines = 8): string {
+  const lines: number[] = [];
+  let pos = 0;
+  while (pos <= text.length) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) break;
+    if (lines.length < maxLines) {
+      lines.push(text.slice(0, idx).split("\n").length);
+    } else {
+      return `${lines.join(", ")}, …`;
+    }
+    pos = idx + Math.max(1, needle.length);
+  }
+  return lines.join(", ");
+}
+
+/** Produce a targeted hint when an exact `editFile` match misses due to line endings, whitespace, or drift. */
 function noMatchHint(text: string, oldString: string): string {
   const normText = text.replace(/\r\n/g, "\n");
   const normOld = oldString.replace(/\r\n/g, "\n");
   if (normText !== text && normText.includes(normOld)) {
     return "; file uses CRLF (\\r\\n) line endings";
   }
+  const fileLines = normText.split("\n");
   const collapse = (value: string) =>
     value
       .split("\n")
@@ -235,7 +281,6 @@ function noMatchHint(text: string, oldString: string): string {
       .join("\n");
   const normNeedle = collapse(normOld);
   if (normNeedle.trim().length > 0) {
-    const fileLines = normText.split("\n");
     const windowSize = normOld.split("\n").length;
     for (let i = 0; i <= fileLines.length - windowSize; i += 1) {
       if (collapse(fileLines.slice(i, i + windowSize).join("\n")) === normNeedle) {
@@ -243,16 +288,104 @@ function noMatchHint(text: string, oldString: string): string {
       }
     }
   }
+  // Anchor fallback: locate the first substantive line of oldString so the caller
+  // can see the drifted lines immediately without spending a separate readFile turn.
+  const anchor = normOld
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length >= 6);
+  if (anchor) {
+    const hits: number[] = [];
+    for (let i = 0; i < fileLines.length; i += 1) {
+      if (fileLines[i]!.trim() === anchor) hits.push(i);
+    }
+    if (hits.length === 0) {
+      for (let i = 0; i < fileLines.length; i += 1) {
+        if (fileLines[i]!.includes(anchor)) hits.push(i);
+      }
+    }
+    if (hits.length > 0 && hits.length <= 5) {
+      const first = hits[0]!;
+      const preview = fileLines
+        .slice(first, first + 3)
+        .map((line, idx) => `${first + idx + 1}: ${line.trimEnd()}`)
+        .join(" | ");
+      const clipped = preview.length <= 200 ? preview : `${preview.slice(0, 199)}…`;
+      const where = hits.map((i) => i + 1).join(", ");
+      return `; first line matches at line ${where} (${clipped})`;
+    }
+  }
   return "";
 }
 
+function applyOneHunk(
+  text: string,
+  input: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+  label?: string,
+): { updated: string; replaced: number; startLine: number; endLine: number } {
+  const prefix = label ? `${label}: ` : "";
+  if (oldString === newString) {
+    throw new ToolError("BAD_ARGUMENT", `${prefix}oldString and newString are identical`);
+  }
+  if (oldString.length === 0) {
+    throw new ToolError("BAD_ARGUMENT", `${prefix}oldString must not be empty`);
+  }
+
+  const occurrences = text.split(oldString).length - 1;
+  if (occurrences === 0) {
+    throw new ToolError(
+      "NO_MATCH",
+      `${prefix}oldString not found in ${input}${noMatchHint(text, oldString)}`,
+    );
+  }
+  if (occurrences > 1 && !replaceAll) {
+    const lines = occurrenceLines(text, oldString);
+    throw new ToolError(
+      "AMBIGUOUS_MATCH",
+      `${prefix}oldString appears ${occurrences} times in ${input} (lines ${lines}); add surrounding context or set replaceAll`,
+    );
+  }
+
+  const firstIdx = text.indexOf(oldString);
+  const startLine = text.slice(0, firstIdx).split("\n").length;
+  const replaced = replaceAll ? occurrences : 1;
+
+  if (replaceAll && occurrences > 1) {
+    const parts = text.split(oldString);
+    const updated = parts.join(newString);
+    const tailLen = parts[parts.length - 1]!.length;
+    const span = updated.slice(0, updated.length - tailLen);
+    const spanLines = span.split("\n").length;
+    const endLine =
+      newString.endsWith("\n") && newString.length > 0 ? Math.max(startLine, spanLines - 1) : spanLines;
+    return { updated, replaced, startLine, endLine };
+  }
+
+  const updated = text.slice(0, firstIdx) + newString + text.slice(firstIdx + oldString.length);
+  const newLines = newString.split("\n").length;
+  const endLine =
+    newString.endsWith("\n") && newString.length > 0
+      ? Math.max(startLine, startLine + newLines - 2)
+      : startLine + newLines - 1;
+  return { updated, replaced, startLine, endLine };
+}
+
+export function editFile(input: string, edits: EditHunk[]): EditResult;
 export function editFile(
   input: string,
   oldString: string,
   newString: string,
+  options?: { replaceAll?: boolean },
+): EditResult;
+export function editFile(
+  input: string,
+  oldOrEdits: string | EditHunk[],
+  newString?: string,
   options: { replaceAll?: boolean } = {},
-): { path: string; replaced: number; startLine: number; endLine: number } {
-  if (oldString === newString) throw new ToolError("BAD_ARGUMENT", "oldString and newString are identical");
+): EditResult {
   const target = confine(input);
   let stat;
   try {
@@ -262,46 +395,61 @@ export function editFile(
   }
   if (!stat.isFile()) throw new ToolError("NOT_A_FILE", `not a file: ${input}`);
 
+  if (Array.isArray(oldOrEdits)) {
+    if (oldOrEdits.length === 0) {
+      throw new ToolError("BAD_ARGUMENT", "edits array must not be empty");
+    }
+    let current = readFileSync(target, "utf8");
+    let totalReplaced = 0;
+    let minStart = Number.POSITIVE_INFINITY;
+    let maxEnd = 0;
+
+    // Validate and apply every hunk in memory first so a failure never leaves
+    // the file half-mutated on disk.
+    for (let i = 0; i < oldOrEdits.length; i += 1) {
+      const hunk = oldOrEdits[i];
+      if (
+        typeof hunk !== "object" ||
+        hunk === null ||
+        typeof hunk.old !== "string" ||
+        typeof hunk.new !== "string"
+      ) {
+        throw new ToolError("BAD_ARGUMENT", `edit[${i}]: must be { old: string, new: string, replaceAll?: boolean }`);
+      }
+      const step = applyOneHunk(
+        current,
+        input,
+        hunk.old,
+        hunk.new,
+        hunk.replaceAll === true,
+        `edit[${i}]`,
+      );
+      current = step.updated;
+      totalReplaced += step.replaced;
+      minStart = Math.min(minStart, step.startLine);
+      maxEnd = Math.max(maxEnd, step.endLine);
+    }
+
+    writeFileSync(target, current, "utf8");
+    return { path: relative(target), replaced: totalReplaced, startLine: minStart, endLine: maxEnd };
+  }
+
+  if (typeof oldOrEdits !== "string" || typeof newString !== "string") {
+    throw new ToolError("BAD_ARGUMENT", "editFile expects (path, old, new, options?) or (path, edits[])");
+  }
   const text = readFileSync(target, "utf8");
-  const occurrences = text.split(oldString).length - 1;
-  if (occurrences === 0) {
-    throw new ToolError("NO_MATCH", `oldString not found in ${input}${noMatchHint(text, oldString)}`);
-  }
-  if (occurrences > 1 && !options.replaceAll) {
-    throw new ToolError(
-      "AMBIGUOUS_MATCH",
-      `oldString appears ${occurrences} times in ${input}; add surrounding context or set replaceAll`,
-    );
-  }
-
-  const firstIdx = text.indexOf(oldString);
-  const startLine = text.slice(0, firstIdx).split("\n").length;
-  const replaced = options.replaceAll ? occurrences : 1;
-
-  if (options.replaceAll && occurrences > 1) {
-    const parts = text.split(oldString);
-    const updated = parts.join(newString);
-    const tailLen = parts[parts.length - 1]!.length;
-    const span = updated.slice(0, updated.length - tailLen);
-    const spanLines = span.split("\n").length;
-    const endLine =
-      newString.endsWith("\n") && newString.length > 0 ? Math.max(startLine, spanLines - 1) : spanLines;
-    writeFileSync(target, updated, "utf8");
-    return { path: relative(target), replaced, startLine, endLine };
-  }
-
-  const updated = text.slice(0, firstIdx) + newString + text.slice(firstIdx + oldString.length);
-  const newLines = newString.split("\n").length;
-  const endLine =
-    newString.endsWith("\n") && newString.length > 0
-      ? Math.max(startLine, startLine + newLines - 2)
-      : startLine + newLines - 1;
-  writeFileSync(target, updated, "utf8");
-  return { path: relative(target), replaced, startLine, endLine };
+  const result = applyOneHunk(text, input, oldOrEdits, newString, options.replaceAll === true);
+  writeFileSync(target, result.updated, "utf8");
+  return {
+    path: relative(target),
+    replaced: result.replaced,
+    startLine: result.startLine,
+    endLine: result.endLine,
+  };
 }
 
 export function listDir(input = "."): { path: string; entries: DirEntry[]; truncated: boolean } {
-  const target = confine(input);
+  const { path: target, display } = confineRead(input);
   let stat;
   try {
     stat = statSync(target);
@@ -324,7 +472,7 @@ export function listDir(input = "."): { path: string; entries: DirEntry[]; trunc
     }
   });
 
-  return { path: relative(target), entries, truncated: all.length > entries.length };
+  return { path: display, entries, truncated: all.length > entries.length };
 }
 
 export type GlobResult = {
@@ -344,12 +492,13 @@ export type GlobResult = {
   hint?: string;
 };
 export type GrepResult = { matches: GrepHit[]; truncated: boolean; ignored: boolean };
+export type GrepFilesResult = { paths: string[]; truncated: boolean; ignored: boolean };
 
 export function glob(
   pattern: string,
   options: { path?: string; all?: boolean } = {},
 ): GlobResult {
-  const base = confine(options.path ?? ".");
+  const { path: base, display: baseDisplay } = confineRead(options.path ?? ".");
   try {
     if (!statSync(base).isDirectory()) throw new ToolError("NOT_A_DIRECTORY", `not a directory: ${options.path}`);
   } catch (error) {
@@ -375,7 +524,7 @@ export function glob(
         cut = true;
         break;
       }
-      paths.push(path.join(relative(base), match));
+      paths.push(path.join(baseDisplay, match));
     }
     return { paths: paths.sort(), truncated: cut };
   };
@@ -398,80 +547,75 @@ export function glob(
   return { ...found, ignored: filtered };
 }
 
-export function grep(
-  pattern: string,
-  options: {
-    path?: string;
-    /**
-     * One filter, or several applied in order the way `rg -g` takes several.
-     * A leading `!` negates, and `\!` asks for a literal `!`.
-     */
-    glob?: string | string[];
-    /**
-     * Overrides the smart-case default. Omit it to get smart case, which is what
-     * most searches want; pass `false` to force an exact case match.
-     */
-    ignoreCase?: boolean;
-    fixed?: boolean;
-    /** Search ignored files too, the way `rg --no-ignore` does. */
-    all?: boolean;
-  } = {},
-): GrepResult {
-  const base = confine(options.path ?? ".");
+export type GrepOptions = {
+  path?: string;
+  /**
+   * One filter, or several applied in order the way `rg -g` takes several.
+   * A leading `!` negates, and `\!` asks for a literal `!`.
+   */
+  glob?: string | string[];
+  /**
+   * Overrides the smart-case default. Omit it to get smart case, which is what
+   * most searches want; pass `false` to force an exact case match.
+   */
+  ignoreCase?: boolean;
+  fixed?: boolean;
+  /** Search ignored files and lockfiles too, the way `rg --no-ignore` does. */
+  all?: boolean;
+  /** Lines of surrounding context (0-10) attached as `before`/`after` arrays. */
+  context?: number;
+  /** Cap matches collected per file (like `rg -m`). */
+  maxPerFile?: number;
+  /** Return matching file paths only (like `rg -l`). */
+  filesOnly?: boolean;
+};
+
+export function grep(pattern: string, options: GrepOptions & { filesOnly: true }): GrepFilesResult;
+export function grep(pattern: string, options?: GrepOptions & { filesOnly?: false }): GrepResult;
+export function grep(pattern: string, options?: GrepOptions): GrepResult | GrepFilesResult;
+export function grep(pattern: string, options: GrepOptions = {}): GrepResult | GrepFilesResult {
+  const { path: base, display: baseDisplay } = confineRead(options.path ?? ".");
+
+  const contextLines =
+    options.context === undefined
+      ? 0
+      : Math.max(0, Math.min(10, Math.floor(options.context)));
+  const maxPerFile =
+    options.maxPerFile === undefined
+      ? Number.POSITIVE_INFINITY
+      : Math.max(1, Math.floor(options.maxPerFile));
+  const filesOnly = options.filesOnly === true;
 
   /**
    * Smart case, the way `rg -S` works: an all-lowercase pattern matches any case,
    * and any uppercase letter in the pattern makes it exact.
-   *
-   * The default used to be case-sensitive, matching `rg` and `grep`. That reads as
-   * a silent miss: on this repository `cardpack` returned 85 lines case-sensitively
-   * and 141 case-insensitively, and a model that wrote it in lowercase had no way
-   * to tell it had seen 40% fewer matches than exist. Uppercase still means exact,
-   * which matters in TypeScript, where `cardpack` and `CardPack` are different
-   * identifiers.
-   *
-   * The test runs on the pattern as written, before `fixed` escapes it, so an
-   * escaped metacharacter cannot look like an uppercase letter.
    */
   const smartCase = !/[A-Z]/.test(pattern);
   const ignoreCase = options.ignoreCase ?? smartCase;
   const regex = new RegExp(options.fixed ? escapeRegex(pattern) : pattern, ignoreCase ? "i" : "");
-  /**
-   * The filters, in the order the caller wrote them.
-   *
-   * A glob with no slash filters by file name at any depth, the way `rg -g
-   * '*.ts'` does: the obvious way to write "TypeScript files" must not silently
-   * mean "TypeScript files directly in this one directory". Matching the whole
-   * relative path made `glob: "*.ts"` return nothing for a nested tree, and an
-   * empty result reads as "no matches" rather than as a filter mistake.
-   *
-   * A slashed glob matches the path from the search root, again like ripgrep.
-   */
   const filters = toGlobFilters(options.glob);
   const hasInclude = filters.some((filter) => !filter.negated);
+  const skipLockfiles = options.all !== true && !hasInclude;
 
   const hits: GrepHit[] = [];
-  // Set only when the cap actually stopped the search, so an exact-boundary result
-  // is not reported as cut. Under-reporting truncation is the failure worth
-  // avoiding: the model narrows a search it was told is partial, but it will
-  // trust a list it was told is complete.
+  const matchingPaths: string[] = [];
   let truncated = false;
+  let skippedLockfile = false;
 
-  /** Search one file. Returns false when the hit cap has been reached. */
-  const searchFile = (full: string): boolean => {
-    // Filter on the name before touching the file. This used to run after the
-    // binary sniff, so every file in the tree was read in full and then thrown
-    // away: on a 114 MB repository, 97.7% of the bytes read belonged to files
-    // the glob rejected. The check is pure string work, so it belongs first.
+  /** Search one file. Returns false when the global cap has been reached. */
+  const searchFile = (full: string, isExplicitFile: boolean): boolean => {
+    const baseName = path.basename(full);
+    if (!isExplicitFile && skipLockfiles && LOCKFILES.has(baseName)) {
+      skippedLockfile = true;
+      return true;
+    }
+
+    // Filter on the name before touching the file.
     if (filters.length > 0) {
-      const passes = accepts(filters, path.basename(full), path.relative(base, full), hasInclude);
+      const passes = accepts(filters, baseName, path.relative(base, full), hasInclude);
       if (!passes) return true;
     }
 
-    // One read, not two. The binary sniff used to read the whole file and the
-    // match loop read it again. `lstat` keeps a symlink out of the results, which
-    // matters for the git path: `git ls-files` lists symlinks, so a link pointing
-    // at /etc/passwd would otherwise be read here.
     let buffer: Buffer;
     try {
       const stats = lstatSync(full);
@@ -483,13 +627,31 @@ export function grep(
     if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return true;
 
     const lines = buffer.toString("utf8").split("\n");
+    let fileHits = 0;
     for (let index = 0; index < lines.length; index += 1) {
       if (!regex.test(lines[index] ?? "")) continue;
+      if (filesOnly) {
+        if (matchingPaths.length >= MAX_GREP_HITS) {
+          truncated = true;
+          return false;
+        }
+        const displayPath = full === base ? baseDisplay : path.join(baseDisplay, path.relative(base, full));
+        matchingPaths.push(displayPath);
+        return true;
+      }
       if (hits.length >= MAX_GREP_HITS) {
         truncated = true;
         return false;
       }
-      hits.push({ path: relative(full), line: index + 1, text: lines[index] ?? "" });
+      const displayPath = full === base ? baseDisplay : path.join(baseDisplay, path.relative(base, full));
+      const hit: GrepHit = { path: displayPath, line: index + 1, text: lines[index] ?? "" };
+      if (contextLines > 0) {
+        hit.before = lines.slice(Math.max(0, index - contextLines), index);
+        hit.after = lines.slice(index + 1, index + 1 + contextLines);
+      }
+      hits.push(hit);
+      fileHits += 1;
+      if (fileHits >= maxPerFile) return true;
     }
     return true;
   };
@@ -502,18 +664,20 @@ export function grep(
   }
 
   if (stat.isFile()) {
-    searchFile(base);
-    return { matches: hits, truncated, ignored: false };
+    searchFile(base, true);
+    return filesOnly
+      ? { paths: matchingPaths, truncated, ignored: false }
+      : { matches: hits, truncated, ignored: false };
   }
 
-  // Respect `.gitignore` by default, like ripgrep does, so a search does not
-  // spend its budget on build output and agent scratch directories. `all: true`
-  // is the escape, and it is also what a non-repository falls back to.
   const { files: candidates, filtered } = searchFiles(base, options.all === true);
   for (const file of candidates) {
-    if (!searchFile(file)) break;
+    if (!searchFile(file, false)) break;
   }
-  return { matches: hits, truncated, ignored: filtered };
+  const ignored = filtered || skippedLockfile;
+  return filesOnly
+    ? { paths: matchingPaths, truncated, ignored }
+    : { matches: hits, truncated, ignored };
 }
 
 function escapeRegex(text: string): string {

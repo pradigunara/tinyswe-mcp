@@ -235,7 +235,7 @@ function frame(meta: FrameMeta, format: string, body: string, blocks: Block[], m
   // rendered output in half, which would cut through XML tags and silently drop
   // sibling blocks.
   if (!blocks.length) {
-    const innerBudget = Math.max(40, maxChars - open.length - close.length - 40);
+    const innerBudget = Math.max(40, maxChars - open.length - close.length - 72);
     return render(clip(body, innerBudget), []);
   }
 
@@ -259,8 +259,8 @@ function frame(meta: FrameMeta, format: string, body: string, blocks: Block[], m
   const fittedBlocks = blocks.map((block, index) => {
     const cap = caps[index]!;
     if (block.text.length <= cap) return block;
-    // Reserve room for clip's elision marker so total stays within budget.
-    return { id: block.id, text: clip(block.text, Math.max(40, cap - 40)) };
+    // Reserve room for clip's elision marker (including optional line range) so total stays within budget.
+    return { id: block.id, text: clip(block.text, Math.max(40, cap - 72)) };
   });
 
   return render(fittedBody, fittedBlocks);
