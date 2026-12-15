@@ -65,14 +65,27 @@ const SKILL_DESCRIPTION =
  * the finished result. The model has to be told to write, because nothing in the
  * tool result prompts it to.
  */
+/**
+ * Narration is on by default for web clients that render tool calls as collapsed
+ * chips; CLI/IDE clients that already render tool activity can opt out with
+ * `TINYSWE_MCP_NO_NARRATE=1`.
+ */
+function narrateEnabled(): boolean {
+  const raw = process.env.TINYSWE_MCP_NO_NARRATE?.trim().toLowerCase();
+  return !(raw === "1" || raw === "true" || raw === "yes");
+}
+
 function buildInstructions(): string {
-  return (
+  const base =
     "This server exposes `init` for project instructions, `skill` for reusable instruction sets, " +
     "and `code` for running JavaScript with shell and file tools in scope. Prefer `code` for " +
     "anything multi-step.\n\n" +
     "Call `init` once at the start of a session. It returns the project's AGENTS.md, the user's " +
-    "personal ~/.agents/AGENTS.md, and the skill list; follow the rules it returns.\n\n" +
-    "Speak before you act. Before each tool call, write one short sentence saying what you are " +
+    "personal ~/.agents/AGENTS.md, and the skill list; follow the rules it returns.";
+  if (!narrateEnabled()) return base;
+  return (
+    base +
+    "\n\nSpeak before you act. Before each tool call, write one short sentence saying what you are " +
     "about to do and why, and end it with an ellipsis and a space: " +
     '"Reading the config... Checking the handlers." The client joins text blocks with no newline, ' +
     "so the ellipsis is what keeps the steps apart. Tool calls appear as collapsed chips, so a " +
@@ -178,8 +191,10 @@ export function createServer(): McpServer {
         "After the frame may come `<ref id=\"@@1\">` (lifted text; the field holds `$ref::@@1`) and " +
         "`<agents path>` (an AGENTS.md you touched; readFile returns `$agents::<path>`).\n\n" +
         API_DOC +
-        "\n\nBefore each call write one short sentence ending in \"...\", because the call itself " +
-        "shows as a collapsed chip.",
+        (narrateEnabled()
+          ? "\n\nBefore each call write one short sentence ending in \"...\", because the call itself " +
+            "shows as a collapsed chip."
+          : ""),
       inputSchema: z.object({
         code: z
           .string()

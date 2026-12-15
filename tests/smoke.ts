@@ -95,6 +95,25 @@ if (!instructions.includes("end it with an ellipsis")) {
   throw new Error("instructions lost the ellipsis separator rule");
 }
 
+// Opting out of narration omits the ellipsis rule from both instructions and `code`.
+const quiet = new Client({ name: "smoke-quiet", version: "0.0.0" });
+await quiet.connect(
+  new StdioClientTransport({
+    command: command!,
+    args,
+    env: { ...process.env, TINYSWE_MCP_ROOT: ROOT, TINYSWE_MCP_NO_NARRATE: "1" } as Record<string, string>,
+    stderr: "inherit",
+  }),
+);
+const quietInstructions = quiet.getInstructions() ?? "";
+const { tools: quietTools } = await quiet.listTools();
+const quietCodeDesc = quietTools.find((t) => t.name === "code")?.description ?? "";
+if (quietInstructions.includes("Speak before you act") || quietCodeDesc.includes('ending in "..."')) {
+  throw new Error("TINYSWE_MCP_NO_NARRATE=1 did not suppress narration rules");
+}
+console.log("[TINYSWE_MCP_NO_NARRATE suppresses narration] yes");
+await quiet.close();
+
 // The catalogue must arrive through the tool, which works through every client.
 const initText = await call("init", {});
 console.log(`\n[init] ${initText.length} chars`);
