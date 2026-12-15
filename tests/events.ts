@@ -12,6 +12,8 @@ import { join } from "node:path";
 // environment is set first and the module is imported dynamically afterwards.
 const ROOT = mkdtempSync(join(tmpdir(), "tinyswe-events-"));
 process.env.TINYSWE_MCP_ROOT = ROOT;
+delete process.env.TINYSWE_MCP_EVENT_LOG;
+delete process.env.TINYSWE_EVENT_LOG;
 
 const { runCode } = await import("../src/sandbox.ts");
 

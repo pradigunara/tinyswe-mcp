@@ -7,7 +7,7 @@ import { emit } from "./events.ts";
 import { discoverInstructions } from "./instructions.ts";
 import { killJob, listJobs, readJob, startBackground } from "./jobs.ts";
 import { editFile, glob, grep, listDir, readFile, writeFile, type EditHunk, type GrepOptions } from "./tools.ts";
-import { confine, workspaceRoot } from "./workspace.ts";
+import { confine, relativeToRoot, workspaceCwd, workspaceRoot } from "./workspace.ts";
 
 /** Keep one event line short; the UI truncates further to fit its column. */
 function short(text: string, max = 90): string {
@@ -282,6 +282,7 @@ export function createApi(
 
   return {
     root: workspaceRoot(),
+    cwd: relativeToRoot(workspaceCwd()),
     readFile: readFileTool,
     writeFile: (input: string, content: string) => {
       forgetIfInstruction(input);
@@ -408,8 +409,8 @@ export function buildApiDoc(includeAgent?: boolean): string {
   const status = agentStatus();
   const withAgent = includeAgent ?? status.active;
   const globalsLine = withAgent
-    ? "Paths are relative to the workspace root. `run`, `job`, `agent`, and `inputs` are also bare globals."
-    : "Paths are relative to the workspace root. `run`, `job`, and `inputs` are also bare globals.";
+    ? "Paths are relative to `cwd` (default: workspace root). `run`, `job`, `agent`, and `inputs` are also bare globals."
+    : "Paths are relative to `cwd` (default: workspace root). `run`, `job`, and `inputs` are also bare globals.";
 
   return `${globalsLine}
 

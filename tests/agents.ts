@@ -29,6 +29,8 @@ delete process.env.TINYSWE_MCP_AGENT_THINKING;
 delete process.env.TINYSWE_MCP_AGENT_MODE;
 delete process.env.TINYSWE_MCP_AGENT_TIMEOUT;
 delete process.env.TINYSWE_AGENT_DEPTH;
+delete process.env.TINYSWE_MCP_EVENT_LOG;
+delete process.env.TINYSWE_EVENT_LOG;
 
 const { agentsRoot, agentStatus, killAgent, listAgents, startAgent, waitAgent } = await import("../src/agents.ts");
 const { buildApiDoc } = await import("../src/api.ts");
@@ -95,7 +97,7 @@ const dump1 = path.join(ROOT, "dump1.json");
 const eventLog = path.join(ROOT, "events.jsonl");
 process.env.TINYSWE_EVENT_LOG = eventLog;
 
-const fastCode = await runCode(`return await agent.run("- fix bug DUMP:${dump1}", { cwd: "sub" });`);
+const fastCode = await runCode(`return await agent.run("- fix bug DUMP:${dump1}");`, undefined, undefined, "sub");
 check("code sandbox agent.run succeeds", fastCode.ok, JSON.stringify(fastCode.error ?? {}));
 const fast = fastCode.result as Record<string, unknown>;
 check("completes in one call", fast.running === false && fast.ok === true && fast.code === 0, JSON.stringify(fast));

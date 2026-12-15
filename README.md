@@ -393,7 +393,7 @@ Replace them with the right call rather than working around the restriction:
 
 | Instead of | Use |
 | --- | --- |
-| `cd sub && make` | `run("make", { cwd: "sub" })` |
+| `cd sub && make` | `code({ cwd: "sub", code: 'return await run("make")' })` or `run("make", { cwd: "sub" })` |
 | `ls \| head` | `tools.listDir(".").entries.slice(0, 10)` |
 | `echo x > f` | `tools.writeFile("f", "x")` |
 | `ls *.txt` | `tools.glob("**/*.txt")` |

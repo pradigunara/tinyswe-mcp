@@ -109,6 +109,8 @@ export function assertUsableRoot(): void {
  * root over postMessage and calls `configureRoot` before touching any path.
  */
 let currentRoot = realpathSync(initial.root);
+/** Per-call working directory (always confined inside `currentRoot`). */
+let currentCwd = currentRoot;
 
 /** How the root was chosen, for startup logging. */
 export const rootSource = initial.source;
@@ -117,8 +119,43 @@ export function workspaceRoot(): string {
   return currentRoot;
 }
 
+export function workspaceCwd(): string {
+  return currentCwd;
+}
+
 export function configureRoot(dir: string): void {
   currentRoot = realpathSync(path.resolve(dir));
+  currentCwd = currentRoot;
+}
+
+/**
+ * Set the per-call working directory, resolved relative to `currentRoot`
+ * (never cumulatively) and confined inside it.
+ */
+export function configureCwd(dir?: string): string {
+  if (dir === undefined) {
+    currentCwd = currentRoot;
+    return currentCwd;
+  }
+  if (typeof dir !== "string" || !dir.trim()) {
+    throw new ToolError("BAD_ARGUMENT", "cwd must be a non-empty path string");
+  }
+  const absolute = path.resolve(currentRoot, dir);
+  const resolved = resolveReal(absolute);
+  if (!insideRoot(resolved)) {
+    throw new ToolError("ESCAPES_ROOT", `path escapes workspace root ${currentRoot}: ${dir}`);
+  }
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    throw new ToolError("NOT_FOUND", `not a directory: ${dir}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new ToolError("NOT_A_DIRECTORY", `not a directory: ${dir}`);
+  }
+  currentCwd = resolved;
+  return currentCwd;
 }
 
 function insideDir(candidate: string, dir: string): boolean {
@@ -194,7 +231,8 @@ function resolveReal(absolute: string): string {
 }
 
 /**
- * Resolve a caller-supplied path and require it to stay inside ROOT.
+ * Resolve a caller-supplied path against the current working directory and
+ * require it to stay inside ROOT.
  *
  * Symlinks are followed before the check, so a link pointing outside the root is
  * rejected. For paths that do not exist yet, the nearest existing ancestor is
@@ -202,7 +240,7 @@ function resolveReal(absolute: string): string {
  * parent directory.
  */
 export function confine(input: string): string {
-  const absolute = path.resolve(currentRoot, input);
+  const absolute = path.resolve(currentCwd, input);
   const resolved = resolveReal(absolute);
   if (!insideRoot(resolved)) {
     throw new ToolError("ESCAPES_ROOT", `path escapes workspace root ${currentRoot}: ${input}`);
@@ -215,11 +253,11 @@ export function confine(input: string): string {
  *
  * Identical to `confine()`, except symlinks under `node_modules/` that resolve
  * into an auto-detected package-manager cache directory are permitted read-only.
- * `display` keeps the workspace-relative logical path so returned paths stay
+ * `display` keeps the `cwd`-relative logical path so returned paths stay
  * directly usable in follow-up calls.
  */
 export function confineRead(input: string): { path: string; display: string } {
-  const absolute = path.resolve(currentRoot, input);
+  const absolute = path.resolve(currentCwd, input);
   const resolved = resolveReal(absolute);
   if (insideRoot(resolved)) {
     return { path: resolved, display: relative(resolved) };
@@ -234,6 +272,10 @@ export function confineRead(input: string): { path: string; display: string } {
 }
 
 export function relative(p: string): string {
+  return p === currentCwd ? "." : path.relative(currentCwd, p);
+}
+
+export function relativeToRoot(p: string): string {
   return p === currentRoot ? "." : path.relative(currentRoot, p);
 }
 

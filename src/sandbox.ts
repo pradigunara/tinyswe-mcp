@@ -56,6 +56,7 @@ export async function runCode(
   code: string,
   timeoutSeconds?: number,
   inputs?: Record<string, string>,
+  cwd?: string,
 ): Promise<CodeResult> {
   if (!code.trim()) throw new ToolError("BAD_ARGUMENT", "code is empty");
 
@@ -121,6 +122,7 @@ export async function runCode(
     worker.postMessage({
       code,
       root: workspaceRoot(),
+      cwd,
       budgetMs: timeoutMs,
       eventLog: process.env.TINYSWE_MCP_EVENT_LOG?.trim() || process.env.TINYSWE_EVENT_LOG?.trim() || undefined,
       agentEnv: snapshotAgentEnv(),

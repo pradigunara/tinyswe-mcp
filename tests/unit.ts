@@ -490,6 +490,81 @@ console.log("\n== agent ergonomics ==");
   check("code binds inputs as raw strings without escaping", r.ok && r.result === tricky, JSON.stringify(r));
 }
 
+// 1b. `cwd` tool argument scopes file tools, run, background jobs, and AGENTS.md discovery
+{
+  mkdirSync(`${ROOT}/cwd-demo`, { recursive: true });
+  writeFileSync(`${ROOT}/cwd-demo/AGENTS.md`, "# Cwd Demo\nScoped rule.\n");
+  writeFileSync(`${ROOT}/cwd-demo/app.ts`, "export const answer = 42;\n");
+
+  const scoped = await runCode(
+    `
+    const found = tools.glob("*.ts").paths;
+    const read = tools.readFile(found[0]);
+    const grepHit = tools.grep("answer").matches[0];
+    const written = tools.writeFile("new.txt", "hi");
+    const edited = tools.editFile("new.txt", "hi", "hello");
+    const parentRead = tools.readFile("../notes.txt", { limit: 1 });
+    const fg = await run("pwd");
+    const bg = run("pwd", { background: true });
+    let escaped = "OK";
+    try { tools.readFile("../../etc/passwd"); } catch (e) { escaped = e.code; }
+    return {
+      cwd: tools.cwd,
+      found,
+      readPath: read.path,
+      grepPath: grepHit?.path,
+      writePath: written.path,
+      editPath: edited.path,
+      parentPath: parentRead.path,
+      parentFirst: parentRead.content.trim(),
+      fg: fg.output.trim(),
+      bgId: bg.id,
+      escaped,
+    };
+    `,
+    undefined,
+    undefined,
+    "cwd-demo",
+  );
+  const s = scoped.result as Record<string, unknown>;
+  check("code({ cwd }) succeeds and reports tools.cwd", scoped.ok && s?.cwd === "cwd-demo", JSON.stringify(scoped));
+  check("code({ cwd }) round-trips glob/read/grep/write/edit paths relative to cwd",
+    JSON.stringify(s?.found) === JSON.stringify(["app.ts"]) &&
+    s?.readPath === "app.ts" &&
+    s?.grepPath === "app.ts" &&
+    s?.writePath === "new.txt" &&
+    s?.editPath === "new.txt",
+    JSON.stringify(s),
+  );
+  check("code({ cwd }) allows ../ inside workspace root while blocking escapes outside root",
+    s?.parentPath === "../notes.txt" && String(s?.parentFirst).toLowerCase() === "alpha" && s?.escaped === "ESCAPES_ROOT",
+    JSON.stringify(s),
+  );
+  check("code({ cwd }) runs commands in cwd", s?.fg === `${ROOT}/cwd-demo`, String(s?.fg));
+  check("code({ cwd }) discovers nested AGENTS.md upfront", scoped.agents.some((b) => b.includes('path="cwd-demo/AGENTS.md"')), JSON.stringify(scoped.agents));
+
+  // Background job started under cwd is pollable & listed from a later root-level code call with root-relative cwd.
+  const polled = await runCode(
+    `const done = await job(${JSON.stringify(s?.bgId)}, { wait: 10 }); const listed = await job(); return { out: done.output.trim(), entry: listed.find((j) => j.id === ${JSON.stringify(s?.bgId)}) };`,
+  );
+  const p = polled.result as { out?: string; entry?: { cwd?: string } };
+  check("background job started under code({ cwd }) is pollable from root with root-relative cwd",
+    polled.ok && p?.out === `${ROOT}/cwd-demo` && p?.entry?.cwd === "cwd-demo",
+    JSON.stringify(polled),
+  );
+
+  // Invalid cwd values fail with typed ToolError codes.
+  for (const [label, badCwd, expected] of [
+    ["missing cwd", "no-such-dir", "NOT_FOUND"],
+    ["file cwd", "notes.txt", "NOT_A_DIRECTORY"],
+    ["escaping cwd", "../../etc", "ESCAPES_ROOT"],
+    ["empty cwd", "", "BAD_ARGUMENT"],
+  ] as const) {
+    const res = await runCode("return 1;", undefined, undefined, badCwd);
+    check(`code({ cwd }) rejects ${label} with ${expected}`, !res.ok && res.error?.code === expected, JSON.stringify(res.error));
+  }
+}
+
 // 2. Atomic batch editFile, AMBIGUOUS_MATCH line numbers, NO_MATCH anchor hint, ToolError code:line
 {
   writeFileSync(`${ROOT}/multi.ts`, "const a = 1;\nconst dup = 0;\nconst b = 2;\nconst dup = 0;\nconst c = 3;\n");

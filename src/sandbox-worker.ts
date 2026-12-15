@@ -8,7 +8,8 @@
 import { configureAgentEnv, type AgentEnvSnapshot } from "./agents/registry.ts";
 import { createApi } from "./api.ts";
 import { configureEvents } from "./events.ts";
-import { ToolError, configureRoot } from "./workspace.ts";
+import { discoverInstructions } from "./instructions.ts";
+import { ToolError, configureCwd, configureRoot } from "./workspace.ts";
 
 const MAX_LOG_CHARS = 20_000;
 /**
@@ -117,6 +118,7 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as
 type Inbound = {
   code: string;
   root: string;
+  cwd?: string;
   budgetMs?: number;
   eventLog?: string;
   agentEnv?: AgentEnvSnapshot;
@@ -151,9 +153,19 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
     blocks: new Map<string, string>(),
     paths: [] as string[],
   };
-  const api = createApi(remainingSeconds, discovery, event.data?.eventLog);
-
   try {
+    if (event.data?.cwd !== undefined) {
+      const resolvedCwd = configureCwd(event.data.cwd);
+      try {
+        const found = discoverInstructions(resolvedCwd, discovery.known);
+        for (const file of found.paths) discovery.known.add(file);
+        found.paths.forEach((file, index) => discovery.blocks.set(file, found.blocks[index]!));
+        discovery.paths.push(...found.paths);
+      } catch {
+        // Discovery never fails the call.
+      }
+    }
+    const api = createApi(remainingSeconds, discovery, event.data?.eventLog);
     // `run`, `job`, (when active) `agent`, and `inputs` are bound as bare globals.
     const inputs: Record<string, string> = event.data?.inputs ? { ...event.data.inputs } : {};
     const fn = new AsyncFunction("tools", "run", "job", "agent", "inputs", code);

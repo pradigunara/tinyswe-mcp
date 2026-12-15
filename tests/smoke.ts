@@ -264,6 +264,15 @@ if (!viaInputs.includes("raw `backticks`")) {
   throw new Error(`inputs payload did not round-trip: ${viaInputs}`);
 }
 
+// `cwd` on the code tool scopes file tools, run, and agent calls for that invocation.
+const viaCwd = await call("code", {
+  cwd: "nested",
+  code: `return { cwd: tools.cwd, pwd: (await run("pwd")).output.trim(), files: tools.glob("*.md").paths };`,
+});
+if (!viaCwd.includes('"cwd":"nested"') || !viaCwd.includes('/nested"') || !viaCwd.includes('"AGENTS.md"')) {
+  throw new Error(`code cwd did not scope tools and run: ${viaCwd}`);
+}
+
 // The case this exists for: a command that outlives one call. The job is started
 // in one `code` call, which returns immediately, and finished in a later one. A
 // remote client caps a call below a build's runtime, so the alternative is asking

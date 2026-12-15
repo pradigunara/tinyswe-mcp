@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { groupLeaderPrefix, mergeEnv, resolveArgv, stripAnsi, validateArgv } from "./command.ts";
-import { ToolError, clip, confine, relative, workspaceRoot } from "./workspace.ts";
+import { ToolError, clip, confine, relativeToRoot, workspaceRoot } from "./workspace.ts";
 
 /**
  * Ensure a private `0o700` directory owned by the current user and not a symlink.
@@ -264,7 +264,7 @@ export function startBackground(
   const started = Date.now();
   writeFileSync(
     path.join(dir, "meta.json"),
-    JSON.stringify({ argv, cwd: relative(cwd), started }),
+    JSON.stringify({ argv, cwd: relativeToRoot(cwd), started }),
     { mode: 0o600 },
   );
 
@@ -282,7 +282,7 @@ export function startBackground(
 
   writeFileSync(
     path.join(dir, "meta.json"),
-    JSON.stringify({ argv, cwd: relative(cwd), started, pid: proc.pid }),
+    JSON.stringify({ argv, cwd: relativeToRoot(cwd), started, pid: proc.pid }),
     { mode: 0o600 },
   );
 

@@ -39,7 +39,7 @@ import {
   type StoredAgentState,
 } from "./agents/types.ts";
 import { groupLeaderPrefix } from "./command.ts";
-import { ToolError, confine, relative, workspaceRoot } from "./workspace.ts";
+import { ToolError, confine, relativeToRoot, workspaceRoot } from "./workspace.ts";
 
 const MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -294,7 +294,7 @@ export async function startAgent(
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   const started = Date.now();
-  const relCwd = relative(cwd);
+  const relCwd = relativeToRoot(cwd);
 
   const request: AgentRequest = {
     id,

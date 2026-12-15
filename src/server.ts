@@ -217,6 +217,10 @@ export function createServer(): McpServer {
         code: z
           .string()
           .describe("JavaScript to run. Top-level await is allowed; use `return` to produce a result."),
+        cwd: z
+          .string()
+          .optional()
+          .describe("Working directory relative to the workspace root for all file tools, run, and agent calls."),
         inputs: z
           .record(z.string(), z.string())
           .optional()
@@ -228,7 +232,7 @@ export function createServer(): McpServer {
           .describe(`Seconds before the worker is terminated (max ${MAX_CODE_TIMEOUT})`),
       }),
     },
-    async ({ code, inputs, timeout }, ctx) => {
+    async ({ code, cwd, inputs, timeout }, ctx) => {
       const progressToken = ctx.mcpReq._meta?.progressToken;
       const canNotify = typeof progressToken === "string" || typeof progressToken === "number";
       let timer: ReturnType<typeof setInterval> | undefined;
@@ -271,7 +275,7 @@ export function createServer(): McpServer {
       }
 
       try {
-        return { content: [{ type: "text", text: formatCodeResult(await runCode(code, timeout, inputs)) }] };
+        return { content: [{ type: "text", text: formatCodeResult(await runCode(code, timeout, inputs, cwd)) }] };
       } catch (error) {
         return { content: [{ type: "text", text: errorText(error) }] };
       } finally {
