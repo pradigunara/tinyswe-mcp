@@ -55,6 +55,49 @@ check("keeps the text around the colour", colored.output.includes("beta"), JSON.
 
 const quoted = await runCommand('printf %s "a b"');
 check("tokenizes quoted arguments", quoted.output.trim() === "a b", JSON.stringify(quoted.output));
+const escapedQuote = await runCommand('printf %s "Fix \\"bug\\" and \\\\"');
+check("unescapes \\\" and \\\\ inside double quotes", escapedQuote.output === 'Fix "bug" and \\', JSON.stringify(escapedQuote.output));
+const regexEscape = await runCommand('printf %s "\\d+"');
+check("keeps non-quote backslashes literal in double quotes", regexEscape.output === "\\d+", JSON.stringify(regexEscape.output));
+const singleLiteral = await runCommand(`printf %s 'a\\"b'`);
+check("keeps single quotes strictly literal", singleLiteral.output === 'a\\"b', JSON.stringify(singleLiteral.output));
+
+// Pre-split argv skips tokenization completely, so shell metacharacters and
+// mixed quotes pass through verbatim without manual escaping.
+const arrayArgv = await runCommand(["printf", "%s", 'line1\n"quoted" & $HOME | *.ts']);
+check(
+  "accepts pre-split string[] argv without quoting",
+  arrayArgv.code === 0 && arrayArgv.output === 'line1\n"quoted" & $HOME | *.ts',
+  JSON.stringify(arrayArgv),
+);
+await expectThrow("rejects empty argv array", () => runCommand([]), "BAD_ARGUMENT");
+await expectThrow("blocks forbidden program in argv array", () => runCommand(["sudo", "id"]), "BLOCKED");
+
+// Per-command environment variables without mutating the parent process.
+const withEnv = await runCommand(["bun", "-e", "process.stdout.write(process.env.TINYSWE_TEST_VAR ?? '')"], {
+  env: { TINYSWE_TEST_VAR: "hello-env" },
+});
+check("passes per-command env vars", withEnv.code === 0 && withEnv.output === "hello-env", JSON.stringify(withEnv));
+check("does not leak per-command env into parent", process.env.TINYSWE_TEST_VAR === undefined);
+await expectThrow(
+  "rejects malformed env var key",
+  () => runCommand(["echo", "ok"], { env: { "BAD=KEY": "1" } }),
+  "BAD_ARGUMENT",
+);
+
+// Stdin input passed directly without temp files.
+const withInput = await runCommand(["cat"], { input: "alpha\nbeta\n" });
+check("feeds stdin via input option", withInput.code === 0 && withInput.output === "alpha\nbeta\n", JSON.stringify(withInput));
+
+// Background jobs also accept string[] argv and env.
+const bgEnv = await runCode(
+  `const j = run(["bun", "-e", "process.stdout.write(process.env.BG_TOKEN ?? '')"], { background: true, env: { BG_TOKEN: "bg-ok" } }); return await job(j.id, { wait: 10 });`,
+);
+check(
+  "background run supports string[] argv and env",
+  bgEnv.ok && (bgEnv.result as { code?: number; output?: string })?.code === 0 && (bgEnv.result as { output?: string })?.output === "bg-ok",
+  JSON.stringify(bgEnv),
+);
 
 // The whole point of dropping the shell: these are rejected as argv, not parsed.
 await expectThrow("rejects semicolon chaining", () => runCommand("echo hi; sudo id"), "BAD_ARGUMENT");

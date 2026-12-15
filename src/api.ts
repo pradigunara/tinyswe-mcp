@@ -174,15 +174,24 @@ function timed<R>(
  */
 export function createApi(remainingSeconds?: () => number, discovery?: Discovery) {
   const run = (
-    command: string,
-    options: { cwd?: string; timeout?: number; raw?: boolean; background?: boolean } = {},
+    command: string | string[],
+    options: {
+      cwd?: string;
+      timeout?: number;
+      raw?: boolean;
+      background?: boolean;
+      env?: Record<string, string>;
+      input?: string;
+    } = {},
   ) => {
-    if (options.background === true) return startBackground(command, options);
+    if (options.background === true) return startBackground(command, { cwd: options.cwd, env: options.env });
     return runCommand(command, {
       cwd: options.cwd,
       timeout: options.timeout,
       raw: options.raw,
       cap: remainingSeconds?.(),
+      env: options.env,
+      input: options.input,
     });
   };
 
@@ -285,9 +294,16 @@ export function createApi(remainingSeconds?: () => number, discovery?: Discovery
     // it touches is only knowable from its arguments; guessing there would fire
     // on every `git status`. File tools know the directory, so they carry it.
     run: (
-      command: string,
-      options: { cwd?: string; timeout?: number; raw?: boolean; background?: boolean } = {},
-    ) => timed("run", command, () => run(command, options)),
+      command: string | string[],
+      options: {
+        cwd?: string;
+        timeout?: number;
+        raw?: boolean;
+        background?: boolean;
+        env?: Record<string, string>;
+        input?: string;
+      } = {},
+    ) => timed("run", Array.isArray(command) ? command.join(" ") : command, () => run(command, options)),
     job: (id: string, options: { wait?: number } = {}) =>
       timed("job", id, () => readJob(id, options.wait, remainingSeconds?.())),
   };
@@ -344,12 +360,13 @@ declare const tools: {
    *  array, and a leading "!" excludes. */
   grep(pattern: string, o?: { path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean }):
     { matches: { path: string; line: number; text: string }[]; truncated: boolean; ignored: boolean };
-  /** One command, no shell: no pipes, chaining, redirection, or globbing. Use cwd, not cd.
+  /** One command, no shell: no pipes, chaining, redirection, or globbing. Pass string[] to
+   *  skip quoting. Use cwd (not cd), env for per-command vars, input for stdin.
    *  timeout is seconds, capped by the time left in this call. */
-  run(command: string, o?: { cwd?: string; timeout?: number; raw?: boolean }):
+  run(command: string | string[], o?: { cwd?: string; timeout?: number; raw?: boolean; env?: Record<string, string>; input?: string }):
     Promise<{ code: number; output: string; timedOut: boolean; cwd: string; ms: number; argv: string[] }>;
   /** background:true starts it in its own session and returns at once, outliving this call. */
-  run(command: string, o: { background: true; cwd?: string }):
+  run(command: string | string[], o: { background: true; cwd?: string; env?: Record<string, string> }):
     { id: string; pid: number; running: true };
   /** Waits up to \`wait\` seconds (default 30, never past this call) for a background job.
    *  While it runs, code is null and output is what it has written so far. */

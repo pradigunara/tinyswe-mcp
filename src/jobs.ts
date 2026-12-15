@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { groupLeaderPrefix, stripAnsi, tokenize, validateArgv } from "./command.ts";
+import { groupLeaderPrefix, mergeEnv, resolveArgv, stripAnsi, validateArgv } from "./command.ts";
 import { ToolError, clip, confine, relative } from "./workspace.ts";
 
 /**
@@ -115,14 +115,15 @@ function snapshot(id: string, dir: string, started: number): JobState {
  * and `rtk` rewrites output that a caller is about to read in full.
  */
 export function startBackground(
-  command: string,
-  options: { cwd?: string } = {},
+  command: string | string[],
+  options: { cwd?: string; env?: Record<string, string> } = {},
 ): JobHandle {
-  const argv = tokenize(command);
+  const argv = resolveArgv(command);
   // Validated before spawning, for the same reason `run` validates before it
   // wraps: the launcher takes a program as an argument, so it would hide the
   // real program from the check.
   validateArgv(argv);
+  const env = mergeEnv(options.env);
 
   const cwd = confine(options.cwd ?? ".");
   if (!statSync(cwd).isDirectory()) {
@@ -145,7 +146,7 @@ export function startBackground(
     // without the launcher needing to parse it.
     cmd: [...groupLeaderPrefix(), process.execPath, launcher, dir, ...argv],
     cwd,
-    env: process.env,
+    env,
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",

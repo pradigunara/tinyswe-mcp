@@ -225,6 +225,17 @@ export function tokenize(command: string): string[] {
     const char = command[index]!;
 
     if (quote) {
+      // Inside double quotes, honour \" and \\ so callers can pass embedded
+      // quotes without breaking tokenization. Other \x sequences (such as \d in
+      // regexes) stay literal; single quotes stay strictly literal like POSIX.
+      if (quote === '"' && char === "\\") {
+        const next = command[index + 1];
+        if (next === '"' || next === "\\") {
+          current += next;
+          index += 1;
+          continue;
+        }
+      }
       if (char === quote) quote = null;
       else current += char;
       continue;
@@ -265,6 +276,52 @@ export function tokenize(command: string): string[] {
   if (hasToken) argv.push(current);
   if (!argv.length) throw new ToolError("BAD_ARGUMENT", "command is empty");
   return argv;
+}
+
+/**
+ * Resolve either a command string (tokenized with no shell) or a pre-split argv
+ * array (skipping tokenization and quoting completely).
+ */
+export function resolveArgv(command: string | string[]): string[] {
+  if (typeof command === "string") return tokenize(command);
+  if (!Array.isArray(command)) {
+    throw new ToolError("BAD_ARGUMENT", "command must be a string or string[]");
+  }
+  if (!command.length) throw new ToolError("BAD_ARGUMENT", "command is empty");
+  const argv: string[] = [];
+  for (const part of command) {
+    if (typeof part !== "string") {
+      throw new ToolError("BAD_ARGUMENT", "command argv entries must be strings");
+    }
+    argv.push(part);
+  }
+  if (!argv[0]!.trim()) throw new ToolError("BAD_ARGUMENT", "command program is empty");
+  return argv;
+}
+
+/**
+ * Merge caller-supplied per-command environment overrides onto `process.env`.
+ * Validates keys and values up front so a non-string or malformed key fails with
+ * a typed `BAD_ARGUMENT` rather than a silent coercion.
+ */
+export function mergeEnv(
+  overrides?: Record<string, string>,
+): Record<string, string | undefined> {
+  if (overrides === undefined) return process.env;
+  if (typeof overrides !== "object" || overrides === null || Array.isArray(overrides)) {
+    throw new ToolError("BAD_ARGUMENT", "env must be an object mapping variable names to strings");
+  }
+  const merged: Record<string, string | undefined> = { ...process.env };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (!key || key.includes("=") || key.includes("\0")) {
+      throw new ToolError("BAD_ARGUMENT", `invalid environment variable name: ${JSON.stringify(key)}`);
+    }
+    if (typeof value !== "string") {
+      throw new ToolError("BAD_ARGUMENT", `env[${JSON.stringify(key)}] must be a string`);
+    }
+    merged[key] = value;
+  }
+  return merged;
 }
 
 export function validateArgv(argv: string[]): void {
@@ -337,6 +394,10 @@ export async function execArgv(
      * the result always names the command the caller asked for.
      */
     rtk?: boolean;
+    /** Extra environment variables merged onto `process.env` for this command only. */
+    env?: Record<string, string>;
+    /** Text fed to the child's stdin instead of closing it. */
+    input?: string;
   },
 ): Promise<RunResult> {
   const timeoutMs = clampTimeout(options.timeout, options.cap) * 1000;
@@ -357,8 +418,8 @@ export async function execArgv(
       proc = Bun.spawn({
         cmd: [...groupLeaderPrefix(), ...spawnArgv],
         cwd: options.cwd,
-        env: process.env,
-        stdin: "ignore",
+        env: mergeEnv(options.env),
+        stdin: options.input !== undefined ? new TextEncoder().encode(options.input) : "ignore",
         stdout: fd,
         stderr: fd,
       });
@@ -411,13 +472,25 @@ export async function execArgv(
  * because no shell is involved.
  */
 export async function runCommand(
-  command: string,
-  options: { cwd?: string; timeout?: number; cap?: number; raw?: boolean } = {},
+  command: string | string[],
+  options: {
+    cwd?: string;
+    timeout?: number;
+    cap?: number;
+    raw?: boolean;
+    env?: Record<string, string>;
+    input?: string;
+  } = {},
 ): Promise<RunResult> {
-  const argv = tokenize(command);
+  if (options.input !== undefined && typeof options.input !== "string") {
+    throw new ToolError("BAD_ARGUMENT", "input must be a string");
+  }
+  const argv = resolveArgv(command);
   // Validate before wrapping, never after: the wrapper takes a program as an
   // argument, so a wrapped argv would hide the real program from this check.
   validateArgv(argv);
+  // Validate env up front before spawning or creating temp dirs.
+  mergeEnv(options.env);
 
   const cwd = confine(options.cwd ?? ".");
   if (!statSync(cwd).isDirectory()) {
@@ -429,7 +502,10 @@ export async function runCommand(
     timeout: options.timeout,
     cwdLabel: relative(cwd),
     cap: options.cap,
-    rtk: !options.raw && shouldWrapWithRtk(argv),
+    // Skip rtk when feeding stdin so the filter wrapper cannot swallow or alter input.
+    rtk: !options.raw && options.input === undefined && shouldWrapWithRtk(argv),
+    env: options.env,
+    input: options.input,
   });
 }
 
