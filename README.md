@@ -1288,5 +1288,12 @@ case runs in a child process, because the module resolves the workspace root at 
   writes and arbitrary symlinks confined; and env vars are tidied under `TINYSWE_MCP_*`
   (`TINYSWE_MCP_EVENT_LOG` with `TINYSWE_EVENT_LOG` fallback, and `TINYSWE_MCP_PROGRESS_INTERVAL`
   in seconds).
+- `v0.13.0` adds an optional `cwd` argument to the `code` tool (relative to the workspace root,
+  confined inside it, and exposed as `tools.cwd`). All file tools (`readFile`, `writeFile`,
+  `editFile`, `listDir`, `glob`, `grep`), `run`, and `agent.run` resolve relative to `cwd` and
+  return `cwd`-relative paths so `glob` -> `readFile` round-trips cleanly while `workspaceRoot`
+  remains the confinement boundary (`../sibling` stays allowed; escaping root stays blocked).
+  Upfront nested `AGENTS.md` discovery runs automatically for `cwd`, and background job / agent
+  stores stay workspace-root-scoped so runs started under a `cwd` remain pollable from any call.
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
