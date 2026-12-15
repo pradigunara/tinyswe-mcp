@@ -217,7 +217,10 @@ export function createApi(remainingSeconds?: () => number, discovery?: Discovery
    * an earlier call already sent, because an explicit read is a request for the
    * current content: the agent may have just edited it.
    */
-  const readFileTool = (input: string, options: { offset?: number; limit?: number } = {}) => {
+  const readFileTool = (
+    input: string,
+    options: { offset?: number; limit?: number; numbered?: boolean } = {},
+  ) => {
     let explicit: string | undefined;
     try {
       const resolved = confine(input);
@@ -324,14 +327,14 @@ interface ToolError extends Error {
 }
 
 declare const tools: {
-  /** UTF-8; offset/limit are 1-based lines. */
-  readFile(path: string, o?: { offset?: number; limit?: number }):
+  /** UTF-8; offset/limit are 1-based lines. Unnumbered by default; set numbered:true for line numbers. */
+  readFile(path: string, o?: { offset?: number; limit?: number; numbered?: boolean }):
     { path: string; startLine: number; content: string; totalLines: number };
   listDir(path?: string):
     { path: string; entries: { name: string; type: "dir" | "file"; size?: number }[]; truncated: boolean };
   writeFile(path: string, content: string): { path: string; bytes: number };
   editFile(path: string, old: string, new: string, o?: { replaceAll?: boolean }):
-    { path: string; replaced: number };
+    { path: string; replaced: number; startLine: number; endLine: number };
   /** Standard glob: "*a*" is top level only, "**/*a*" is recursive. hint appears when the
    *  result is empty but a recursive pattern would match. all:true searches ignored files. */
   glob(pattern: string, o?: { path?: string; all?: boolean }):

@@ -112,11 +112,12 @@ check("reports a missing binary", missing.code === 127, `${missing.code} ${missi
 
 console.log("\n== file tools ==");
 const read = readFile("notes.txt", { offset: 2, limit: 2 });
-check("reads a line range", read.content.includes("beta") && read.startLine === 2, read.content);
+check("reads a line range unnumbered by default", read.content === "beta\ngamma" && read.startLine === 2, JSON.stringify(read.content));
+const numberedRead = readFile("notes.txt", { offset: 2, limit: 2, numbered: true });
 check(
-  "numbers lines without width padding",
-  read.content.startsWith("2\t"),
-  JSON.stringify(read.content.slice(0, 12)),
+  "numbers lines without width padding when numbered:true",
+  numberedRead.content.startsWith("2\t") && numberedRead.content.includes("3\tgamma"),
+  JSON.stringify(numberedRead.content),
 );
 
 await expectThrow("rejects ../ escape", () => readFile("../../etc/passwd"), "ESCAPES_ROOT");
@@ -131,9 +132,31 @@ await expectThrow("edit rejects missing match", () => editFile("notes.txt", "zzz
 await expectThrow("edit rejects ambiguous match", () => editFile("notes.txt", "beta", "BETA"), "AMBIGUOUS_MATCH");
 
 const edited = editFile("notes.txt", "alpha", "ALPHA");
-check("edit replaces unique match", edited.replaced === 1);
+check("edit replaces unique match and reports line span", edited.replaced === 1 && edited.startLine === 1 && edited.endLine === 1, JSON.stringify(edited));
 const all = editFile("notes.txt", "beta", "BETA", { replaceAll: true });
-check("edit replaces all", all.replaced === 2, `replaced=${all.replaced}`);
+check("edit replaces all and reports bounding line span", all.replaced === 2 && all.startLine === 2 && all.endLine === 4, JSON.stringify(all));
+
+writeFileSync(`${ROOT}/crlf.txt`, "first\r\nsecond\r\n");
+try {
+  editFile("crlf.txt", "first\nsecond", "FIRST\nSECOND");
+  check("edit NO_MATCH hints on CRLF mismatch", false, "did not throw");
+} catch (error) {
+  const err = error as { code?: string; message?: string };
+  check("edit NO_MATCH hints on CRLF mismatch", err.code === "NO_MATCH" && Boolean(err.message?.includes("CRLF")), String(err.message));
+}
+
+writeFileSync(`${ROOT}/indent.txt`, "function f() {\n    return 1;\n}\n");
+try {
+  editFile("indent.txt", "function f() {\n  return 1;\n}", "function f() {\n  return 2;\n}");
+  check("edit NO_MATCH hints on whitespace/indentation drift", false, "did not throw");
+} catch (error) {
+  const err = error as { code?: string; message?: string };
+  check(
+    "edit NO_MATCH hints on whitespace/indentation drift",
+    err.code === "NO_MATCH" && Boolean(err.message?.includes("line 1")),
+    String(err.message),
+  );
+}
 
 const listed = listDir(".");
 check("lists dirs first", listed.entries[0]?.type === "dir", JSON.stringify(listed.entries[0]));

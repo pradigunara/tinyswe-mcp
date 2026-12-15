@@ -144,7 +144,7 @@ function searchFiles(base: string, all: boolean): { files: string[]; filtered: b
 
 export function readFile(
   input: string,
-  options: { offset?: number; limit?: number } = {},
+  options: { offset?: number; limit?: number; numbered?: boolean } = {},
 ): { path: string; startLine: number; content: string; totalLines: number } {
   const target = confine(input);
   let stat;
@@ -161,14 +161,18 @@ export function readFile(
 
   const lines = readFileSync(target, "utf8").split("\n");
   const slice = lines.slice(start - 1, start - 1 + limit);
-  // No width padding: at 7 characters per line it cost more than the escaping
-  // did, and `startLine` already tells the reader where the numbering starts.
-  const numbered = slice.map((line, index) => `${start + index}\t${line}`).join("\n");
+  // Unnumbered by default so callers inside `code` can parse or match `content`
+  // directly (e.g. JSON.parse) without stripping prefixes. Pass `numbered: true`
+  // to get compact unpadded line numbers.
+  const rendered =
+    options.numbered === true
+      ? slice.map((line, index) => `${start + index}\t${line}`).join("\n")
+      : slice.join("\n");
 
   return {
     path: relative(target),
     startLine: start,
-    content: slice.length ? clip(numbered) : `(no lines at offset ${start})`,
+    content: slice.length ? clip(rendered) : `(no lines at offset ${start})`,
     totalLines: lines.length,
   };
 }
@@ -187,12 +191,37 @@ export function writeFile(input: string, content: string): { path: string; bytes
   return { path: relative(target), bytes: Buffer.byteLength(content, "utf8") };
 }
 
+/** Produce a targeted hint when an exact `editFile` match misses due to line endings or whitespace. */
+function noMatchHint(text: string, oldString: string): string {
+  const normText = text.replace(/\r\n/g, "\n");
+  const normOld = oldString.replace(/\r\n/g, "\n");
+  if (normText !== text && normText.includes(normOld)) {
+    return "; file uses CRLF (\\r\\n) line endings";
+  }
+  const collapse = (value: string) =>
+    value
+      .split("\n")
+      .map((line) => line.trim().replace(/[ \t]+/g, " "))
+      .join("\n");
+  const normNeedle = collapse(normOld);
+  if (normNeedle.trim().length > 0) {
+    const fileLines = normText.split("\n");
+    const windowSize = normOld.split("\n").length;
+    for (let i = 0; i <= fileLines.length - windowSize; i += 1) {
+      if (collapse(fileLines.slice(i, i + windowSize).join("\n")) === normNeedle) {
+        return `; similar text found around line ${i + 1} with different whitespace/indentation`;
+      }
+    }
+  }
+  return "";
+}
+
 export function editFile(
   input: string,
   oldString: string,
   newString: string,
   options: { replaceAll?: boolean } = {},
-): { path: string; replaced: number } {
+): { path: string; replaced: number; startLine: number; endLine: number } {
   if (oldString === newString) throw new ToolError("BAD_ARGUMENT", "oldString and newString are identical");
   const target = confine(input);
   let stat;
@@ -205,7 +234,9 @@ export function editFile(
 
   const text = readFileSync(target, "utf8");
   const occurrences = text.split(oldString).length - 1;
-  if (occurrences === 0) throw new ToolError("NO_MATCH", `oldString not found in ${input}`);
+  if (occurrences === 0) {
+    throw new ToolError("NO_MATCH", `oldString not found in ${input}${noMatchHint(text, oldString)}`);
+  }
   if (occurrences > 1 && !options.replaceAll) {
     throw new ToolError(
       "AMBIGUOUS_MATCH",
@@ -213,12 +244,30 @@ export function editFile(
     );
   }
 
+  const firstIdx = text.indexOf(oldString);
+  const startLine = text.slice(0, firstIdx).split("\n").length;
   const replaced = options.replaceAll ? occurrences : 1;
-  const updated = options.replaceAll
-    ? text.split(oldString).join(newString)
-    : text.replace(oldString, newString);
+
+  if (options.replaceAll && occurrences > 1) {
+    const parts = text.split(oldString);
+    const updated = parts.join(newString);
+    const tailLen = parts[parts.length - 1]!.length;
+    const span = updated.slice(0, updated.length - tailLen);
+    const spanLines = span.split("\n").length;
+    const endLine =
+      newString.endsWith("\n") && newString.length > 0 ? Math.max(startLine, spanLines - 1) : spanLines;
+    writeFileSync(target, updated, "utf8");
+    return { path: relative(target), replaced, startLine, endLine };
+  }
+
+  const updated = text.slice(0, firstIdx) + newString + text.slice(firstIdx + oldString.length);
+  const newLines = newString.split("\n").length;
+  const endLine =
+    newString.endsWith("\n") && newString.length > 0
+      ? Math.max(startLine, startLine + newLines - 2)
+      : startLine + newLines - 1;
   writeFileSync(target, updated, "utf8");
-  return { path: relative(target), replaced };
+  return { path: relative(target), replaced, startLine, endLine };
 }
 
 export function listDir(input = "."): { path: string; entries: DirEntry[]; truncated: boolean } {
