@@ -328,9 +328,45 @@ check("an explicit path inside an ignored dir is searched", insideIgnored.matche
 check("and is not reported as filtered", insideIgnored.ignored === false, JSON.stringify({ ignored: insideIgnored.ignored }));
 
 // Outside a work tree there is no ignore file to consult, so the heuristic skip
-// list is the fallback. It must not silently return nothing.
+// list is the fallback. It must not silently return nothing, and glob must agree.
 const loose = grep("needle", { path: many });
 check("searches outside a repository", loose.matches.length === 500, `matches=${loose.matches.length}`);
+const nonRepo = `${ROOT}/non-repo`;
+mkdirSync(`${nonRepo}/node_modules/pkg`, { recursive: true });
+writeFileSync(`${nonRepo}/app.ts`, "export const ok = 1;\n");
+writeFileSync(`${nonRepo}/node_modules/pkg/index.ts`, "export const ok = 2;\n");
+const nonRepoGlob = glob("**/*.ts", { path: nonRepo });
+check(
+  "glob skips node_modules outside a repository just like grep",
+  nonRepoGlob.paths.some((p) => p.endsWith("app.ts")) &&
+    !nonRepoGlob.paths.some((p) => p.includes("node_modules")),
+  JSON.stringify(nonRepoGlob.paths),
+);
+
+// Multi-repo root: searching from a non-git parent delegates nested git repos to git ls-files.
+const multiParent = `${ROOT}/multi-parent`;
+const nestedRepo = `${multiParent}/subrepo`;
+mkdirSync(`${nestedRepo}/.next`, { recursive: true });
+writeFileSync(`${nestedRepo}/.gitignore`, ".next/\n");
+writeFileSync(`${nestedRepo}/src.ts`, "export const multiNeedle = 1;\n");
+writeFileSync(`${nestedRepo}/.next/gen.ts`, "export const multiNeedle = 2;\n");
+await runCommand("git init -q", { cwd: nestedRepo });
+const multiGrep = grep("multiNeedle", { path: multiParent });
+const multiGlob = glob("**/*.ts", { path: multiParent });
+check(
+  "multi-repo root respects nested repo .gitignore in grep",
+  multiGrep.ignored === true &&
+    multiGrep.matches.length === 1 &&
+    multiGrep.matches[0]!.path.endsWith("subrepo/src.ts"),
+  JSON.stringify(multiGrep),
+);
+check(
+  "multi-repo root respects nested repo .gitignore in glob",
+  multiGlob.ignored === true &&
+    multiGlob.paths.some((p) => p.endsWith("subrepo/src.ts")) &&
+    !multiGlob.paths.some((p) => p.includes(".next")),
+  JSON.stringify(multiGlob),
+);
 
 console.log("\n== code sandbox ==");
 const composed = await runCode(`

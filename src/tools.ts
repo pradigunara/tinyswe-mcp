@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 import { ToolError, clip, confine, relative } from "./workspace.ts";
@@ -129,10 +129,40 @@ function walkFiles(base: string, skip: Set<string>): string[] {
  * lists no files for a directory that has some, the directory itself is ignored,
  * so fall back to walking it.
  */
+/**
+ * Walk a non-repository directory, delegating any nested git repository to
+ * `git ls-files` so multi-repo workspaces still respect each repo's `.gitignore`.
+ */
+function walkWithSubRepos(base: string): { files: string[]; filtered: boolean } {
+  const files: string[] = [];
+  let filtered = false;
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (HEURISTIC_SKIP.has(entry.name)) continue;
+        if (existsSync(path.join(full, ".git"))) {
+          const subListed = gitListedFiles(full);
+          if (subListed !== null) {
+            files.push(...subListed);
+            filtered = true;
+            continue;
+          }
+        }
+        walk(full);
+        continue;
+      }
+      if (entry.isFile()) files.push(full);
+    }
+  };
+  walk(base);
+  return { files, filtered };
+}
+
 function searchFiles(base: string, all: boolean): { files: string[]; filtered: boolean } {
   if (all) return { files: walkFiles(base, ALWAYS_SKIP), filtered: false };
   const listed = gitListedFiles(base);
-  if (listed === null) return { files: walkFiles(base, HEURISTIC_SKIP), filtered: false };
+  if (listed === null) return walkWithSubRepos(base);
   if (listed.length === 0) {
     const walked = walkFiles(base, HEURISTIC_SKIP);
     // A directory with files that git will not list is itself ignored, so honor
@@ -328,20 +358,19 @@ export function glob(
   }
 
   // Same file set as `grep`, so the two cannot disagree about what exists.
-  // `Bun.Glob` does not read `.gitignore` (verified), so without this a glob
-  // listed a build directory that grep then refused to search.
+  // `Bun.Glob` does not read `.gitignore` or skip `node_modules`/`.git` (verified),
+  // so filtering against `searchFiles` keeps both tools aligned inside and outside
+  // a repository.
   const { files: candidates, filtered } = searchFiles(base, options.all === true);
-  const allowed = filtered ? new Set(candidates) : null;
+  const allowed = new Set(candidates);
 
-  /** Scan one pattern, applying the same ignore filter. */
+  /** Scan one pattern, applying the same candidate filter as `grep`. */
   const scan = (candidate: string, limit: number): { paths: string[]; truncated: boolean } => {
     const paths: string[] = [];
     let cut = false;
     for (const match of new Bun.Glob(candidate).scanSync({ cwd: base, onlyFiles: true })) {
       const full = path.resolve(base, match);
-      // Outside a repository `allowed` is null and nothing is filtered, which is
-      // the same fallback `grep` takes.
-      if (allowed && !allowed.has(full)) continue;
+      if (!allowed.has(full)) continue;
       if (paths.length >= limit) {
         cut = true;
         break;
