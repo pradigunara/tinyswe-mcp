@@ -1262,5 +1262,16 @@ case runs in a child process, because the module resolves the workspace root at 
   `git ls-files`; and `TINYSWE_MCP_NO_NARRATE=1` opts out of the ellipsis narration rule. **Behaviour
   change:** `readFile` now returns unnumbered content by default so `code` callers can parse it
   directly; pass `{ numbered: true }` for line numbers.
+- `v0.11.0` adds local coding-agent delegation inside `code` (`tools.agent` and bare global `agent`
+  with `run`, `wait`, `kill`, and `list`), auto-enabled when `pi` is on `PATH` and cleanly omitted
+  from both the sandbox and tool schema when unavailable or disabled (`TINYSWE_MCP_AGENT=off`). Runs
+  execute inside a detached `setsid` supervisor (`src/agent-runner.ts`) draining `pi --mode json
+  --no-mcp` into an isolated per-workspace session directory and atomic `state.json`, with a 120s
+  default poll window (`TINYSWE_MCP_AGENT_WAIT`), 600s hard timeout (`TINYSWE_MCP_AGENT_TIMEOUT`),
+  session resume/fork, read-only mode ceiling (`TINYSWE_MCP_AGENT_MODE=read`), host-default
+  model/thinking with per-call and env overrides, recursion guards (`TINYSWE_AGENT_DEPTH`, stripped
+  `TINYSWE_MCP_*`/`TINYSWE_EVENT_LOG`), live `agent_op` telemetry events, and optional manual-poll
+  mode (`TINYSWE_MCP_AGENT_NO_POLL=1`). Also adds non-breaking `notifications/progress` heartbeats
+  every 15s during long `code` calls whenever the client supplies `_meta.progressToken`.
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.

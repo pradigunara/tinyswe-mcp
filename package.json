@@ -1,6 +1,6 @@
 {
   "name": "tinyswe-mcp",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "MCP server exposing a sandboxed shell, file tools, and skills to external agents",
   "type": "module",
   "bin": {
