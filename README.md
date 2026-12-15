@@ -334,6 +334,36 @@ and `timedOut` on the result. The exit code is in `code`, and `127` means the pr
 Call `await job()` with no arguments to list workspace jobs, or `await job(id, { kill: true })` to
 stop one.
 
+### Delegating to a local coding agent (`agent`)
+
+When `pi` is installed on `PATH`, the `code` sandbox automatically exposes `tools.agent` and the
+bare global `agent` (`run`, `wait`, `kill`, `list`). When `pi` is not installed or
+`TINYSWE_MCP_AGENT=off` is set, `agent` is omitted from both the sandbox and the tool description
+(zero schema tokens).
+
+Each `agent.run(prompt, options)` starts a detached `setsid` supervisor (`src/agent-runner.ts`)
+running `pi --mode json --no-mcp` with an isolated per-workspace `--session-dir`, drains JSONL
+output continuously into an atomic `state.json`, and emits live `agent_op` events to
+`TINYSWE_EVENT_LOG`.
+
+- **`wait`** (default `120`s, overridden by `TINYSWE_MCP_AGENT_WAIT`, always clamped below the
+  current `code` call deadline) is the poll window before returning a snapshot. The call returns
+  immediately when the agent finishes; if `wait` elapses first, `running: true` is returned without
+  stopping the agent, and a follow-up `await agent.wait(id)` keeps waiting.
+- **`timeout`** (default `600`s, overridden by `TINYSWE_MCP_AGENT_TIMEOUT`) is the hard wall-clock
+  cap enforced by the detached runner.
+- **Model & thinking** default to whatever the host `pi` has configured unless overridden via
+  `TINYSWE_MCP_AGENT_MODEL` / `TINYSWE_MCP_AGENT_THINKING` or per-call options.
+- **Sessions:** pass `{ session: state.sessionId }` to continue or `{ fork: state.sessionId }` to
+  branch.
+- **Manual polling:** set `TINYSWE_MCP_AGENT_NO_POLL=1` to instruct the calling model not to poll
+  `agent.wait()` in a loop when `agent.run()` returns `running: true`, letting the user ask to check.
+- **Progress heartbeats:** when a client passes `_meta.progressToken` on `tools/call`, long `code`
+  calls emit periodic `notifications/progress` heartbeats (every 15s, best-effort).
+- **Guardrails:** `--no-mcp` prevents MCP recursion, `TINYSWE_MCP_*` and `TINYSWE_EVENT_LOG` are
+  stripped from the child environment, `TINYSWE_AGENT_DEPTH=1` blocks nested delegation, and
+  `TINYSWE_MCP_AGENT_MODE=read` enforces read-only tools (`read,grep,find,ls`).
+
 
 A trivial command costs one line. These are rejected, with an error that names the operator:
 

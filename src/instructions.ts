@@ -17,6 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { agentStatus } from "./agents.ts";
 import { rtkActive, runCommand } from "./command.ts";
 import { listSkills, type SkillMeta } from "./skills.ts";
 import { ToolError, confine, rootSource, workspaceRoot } from "./workspace.ts";
@@ -278,6 +279,15 @@ export async function renderInit(): Promise<{ text: string; paths: string[] }> {
         "summary rather than everything the command printed. Pass run(cmd, {raw: true}) when " +
         "you need it verbatim. rtk itself is refused as a command, so `raw` is the only way.",
     );
+  }
+
+  const agent = agentStatus();
+  if (agent.active) {
+    const details = [`backend: ${agent.backend}`];
+    if (agent.forcedMode) details.push(`mode locked to ${agent.forcedMode}`);
+    if (agent.defaultModel) details.push(`default model: ${agent.defaultModel}`);
+    if (agent.noPoll) details.push("manual polling: if running, report id and let the user ask to check");
+    lines.push("", "# Agent", `Local coding agent available via \`agent\` (${details.join(", ")}).`);
   }
 
   if (notes.length) {

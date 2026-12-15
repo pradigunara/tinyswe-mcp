@@ -1,5 +1,7 @@
 import path from "node:path";
 
+import { agentStatus, killAgent, listAgents, startAgent, waitAgent } from "./agents.ts";
+import type { AgentRunOptions } from "./agents/types.ts";
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT, runCommand } from "./command.ts";
 import { emit } from "./events.ts";
 import { discoverInstructions } from "./instructions.ts";
@@ -72,6 +74,16 @@ function summarise(tool: string, value: unknown): string {
       case "job":
         if (Array.isArray(value)) return `${value.length} job${value.length === 1 ? "" : "s"}`;
         return record.running === true ? "running" : `exit ${record.code}`;
+      case "agent.list":
+        return Array.isArray(value) ? `${value.length} run${value.length === 1 ? "" : "s"}` : "";
+      case "agent.run":
+      case "agent.wait":
+      case "agent.kill": {
+        const turns = typeof record.turns === "number" ? record.turns : 0;
+        if (record.running === true) return turns > 0 ? `${turns}t running` : "running";
+        if (record.ok === true) return turns > 0 ? `done (${turns}t)` : "done";
+        return `exit ${record.code ?? "?"}`;
+      }
       default:
         return "";
     }
@@ -173,7 +185,11 @@ function timed<R>(
  * and no detail. The wrapper is a single choke point, so no tool can be added
  * without being reported.
  */
-export function createApi(remainingSeconds?: () => number, discovery?: Discovery) {
+export function createApi(
+  remainingSeconds?: () => number,
+  discovery?: Discovery,
+  eventLog?: string,
+) {
   const run = (
     command: string | string[],
     options: {
@@ -310,6 +326,20 @@ export function createApi(remainingSeconds?: () => number, discovery?: Discovery
       if (options.kill === true) return timed("job", `kill ${id}`, () => killJob(id));
       return timed("job", id, () => readJob(id, options.wait, remainingSeconds?.()));
     },
+    ...(agentStatus().active
+      ? {
+          agent: {
+            run: (prompt: string, options: AgentRunOptions = {}) =>
+              timed("agent.run", prompt, () =>
+                startAgent(prompt, options, remainingSeconds?.(), eventLog),
+              ),
+            wait: (id: string, options: { wait?: number } = {}) =>
+              timed("agent.wait", id, () => waitAgent(id, options.wait, remainingSeconds?.())),
+            kill: (id: string) => timed("agent.kill", id, () => killAgent(id)),
+            list: () => timed("agent.list", "list", async () => listAgents()),
+          },
+        }
+      : {}),
   };
 }
 
@@ -338,13 +368,52 @@ export type SandboxApi = ReturnType<typeof createApi>;
  * `ToolError` binding: a declared class would let `e instanceof ToolError` type
  * check and then throw at runtime.
  */
-export const API_DOC = `Paths are relative to the workspace root. \`run\` and \`job\` are also bare globals.
+function agentDoc(defaultWait: number, noPoll: boolean): string {
+  const pollRule = noPoll
+    ? "\n   *  If run() returns running:true, do NOT call wait() in a loop; report the run id and progress and let the user ask to check."
+    : "";
+  return `
+  /** Local coding agent (runs detached so it outlives one call).
+   *  run() and wait() poll up to \`wait\` seconds (default ${defaultWait}, clamped to this call) before returning.${pollRule}
+   *  Pass \`session\` or \`fork\` with a prior sessionId to continue or branch; omit model/thinking for host defaults.
+   *  mode:"read" restricts the agent to read-only tools. */
+  agent: {
+    run(prompt: string, o?: {
+      cwd?: string; mode?: "edit" | "read"; session?: string; fork?: string;
+      model?: string; thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+      wait?: number; timeout?: number; systemPrompt?: string;
+    }): Promise<AgentState>;
+    wait(id: string, o?: { wait?: number }): Promise<AgentState>;
+    kill(id: string): Promise<AgentState>;
+    list(): Promise<{ id: string; running: boolean; ok: boolean | null; sessionId: string | null; cwd: string; backend: string; turns: number; prompt: string; ms: number }[]>;
+  };`;
+}
+
+const AGENT_STATE_DOC = `
+interface AgentState {
+  id: string; running: boolean; ok: boolean | null; code: number | null; sessionId: string | null;
+  cwd: string; backend: string; model?: string; turns: number;
+  activeTool: { tool: string; target: string; elapsedMs: number } | null;
+  recentTools: { tool: string; target: string; ok: boolean; ms?: number }[];
+  filesTouched: string[]; text: string;
+  usage?: { input: number; output: number; cacheRead: number; cost: number };
+  error?: string; ms: number;
+}`;
+
+export function buildApiDoc(includeAgent?: boolean): string {
+  const status = agentStatus();
+  const withAgent = includeAgent ?? status.active;
+  const globalsLine = withAgent
+    ? "Paths are relative to the workspace root. `run`, `job`, and `agent` are also bare globals."
+    : "Paths are relative to the workspace root. `run` and `job` are also bare globals.";
+
+  return `${globalsLine}
 
 /** Thrown, not constructible in the sandbox. */
 interface ToolError extends Error {
   code: "ESCAPES_ROOT" | "NOT_FOUND" | "NOT_A_FILE" | "NOT_A_DIRECTORY" | "IS_BINARY"
       | "AMBIGUOUS_MATCH" | "NO_MATCH" | "BLOCKED" | "TIMEOUT" | "BAD_ARGUMENT";
-}
+}${withAgent ? `\n${AGENT_STATE_DOC}` : ""}
 
 declare const tools: {
   /** UTF-8; offset/limit are 1-based lines. Unnumbered by default; set numbered:true for line numbers. */
@@ -377,10 +446,13 @@ declare const tools: {
   /** Waits up to \`wait\` seconds (default 30, never past this call), or stops the job with kill:true.
    *  While it runs, code is null and output is what it has written so far. */
   job(id: string, o?: { wait?: number; kill?: boolean }):
-    Promise<{ id: string; running: boolean; code: number | null; output: string; ms: number }>;
+    Promise<{ id: string; running: boolean; code: number | null; output: string; ms: number }>;${withAgent ? agentDoc(status.defaultWait, status.noPoll) : ""}
 };
 
 truncated: partial result. ignored: .gitignore was applied.
 Long work: the client caps a call, so a build or server must outlive one.
 run(cmd, {background:true}), then job(id, {wait:30}); a later call with the same id keeps
 waiting. Never ask the user to check a process.`;
+}
+
+export const API_DOC = buildApiDoc();

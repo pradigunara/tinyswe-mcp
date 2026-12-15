@@ -16,7 +16,7 @@
   "scripts": {
     "start": "bun run src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun run tests/unit.ts && bun run tests/serialize.ts && bun run tests/skills.ts && bun run tests/root.ts && bun run tests/events.ts && bun run tests/instructions.ts && bun run tests/smoke.ts"
+    "test": "bun run tests/unit.ts && bun run tests/serialize.ts && bun run tests/skills.ts && bun run tests/root.ts && bun run tests/events.ts && bun run tests/instructions.ts && bun run tests/agents.ts && bun run tests/smoke.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

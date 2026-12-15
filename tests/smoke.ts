@@ -114,6 +114,61 @@ if (quietInstructions.includes("Speak before you act") || quietCodeDesc.includes
 console.log("[TINYSWE_MCP_NO_NARRATE suppresses narration] yes");
 await quiet.close();
 
+// When TINYSWE_MCP_AGENT=off, the code schema and init omit agent completely.
+const noAgent = new Client({ name: "smoke-no-agent", version: "0.0.0" });
+await noAgent.connect(
+  new StdioClientTransport({
+    command: command!,
+    args,
+    env: { ...process.env, TINYSWE_MCP_ROOT: ROOT, TINYSWE_MCP_AGENT: "off" } as Record<string, string>,
+    stderr: "inherit",
+  }),
+);
+const { tools: noAgentTools } = await noAgent.listTools();
+const noAgentCodeDesc = noAgentTools.find((t) => t.name === "code")?.description ?? "";
+if (noAgentCodeDesc.includes("interface AgentState") || noAgentCodeDesc.includes("agent: {")) {
+  throw new Error("TINYSWE_MCP_AGENT=off did not omit agent from code tool description");
+}
+const noAgentInit = (
+  (await noAgent.callTool({ name: "init", arguments: {} })).content as Array<{ text?: string }>
+)
+  .map((part) => part.text ?? "")
+  .join("\n");
+if (noAgentInit.includes("# Agent")) {
+  throw new Error("TINYSWE_MCP_AGENT=off did not omit # Agent from init");
+}
+console.log("[TINYSWE_MCP_AGENT=off omits agent from schema and init] yes");
+await noAgent.close();
+
+// Long code calls emit notifications/progress heartbeats when the client passes a progressToken.
+const prog = new Client({ name: "smoke-progress", version: "0.0.0" });
+await prog.connect(
+  new StdioClientTransport({
+    command: command!,
+    args,
+    env: {
+      ...process.env,
+      TINYSWE_MCP_ROOT: ROOT,
+      TINYSWE_MCP_PROGRESS_INTERVAL_MS: "80",
+    } as Record<string, string>,
+    stderr: "inherit",
+  }),
+);
+const ticks: Array<{ progress: number; message?: string }> = [];
+await prog.callTool(
+  { name: "code", arguments: { code: 'await Bun.sleep(260); return "ok";' } },
+  {
+    onprogress: (p) => {
+      ticks.push({ progress: p.progress, message: p.message });
+    },
+  },
+);
+if (ticks.length < 2 || ticks[0]!.progress !== 1 || !String(ticks[0]!.message).includes("running")) {
+  throw new Error(`expected >=2 progress heartbeats, got ${JSON.stringify(ticks)}`);
+}
+console.log(`[notifications/progress heartbeats arrive (${ticks.length} ticks)] yes`);
+await prog.close();
+
 // The catalogue must arrive through the tool, which works through every client.
 const initText = await call("init", {});
 console.log(`\n[init] ${initText.length} chars`);

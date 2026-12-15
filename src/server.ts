@@ -4,7 +4,8 @@ import * as z from "zod/v4";
 
 import pkg from "../package.json" with { type: "json" };
 
-import { API_DOC } from "./api.ts";
+import { agentStatus } from "./agents.ts";
+import { buildApiDoc } from "./api.ts";
 import { formatRun } from "./command.ts";
 import { renderInit } from "./instructions.ts";
 import { DEFAULT_CODE_TIMEOUT, MAX_CODE_TIMEOUT, formatCodeResult, rememberInstructions, runCode } from "./sandbox.ts";
@@ -70,6 +71,20 @@ const SKILL_DESCRIPTION =
  * chips; CLI/IDE clients that already render tool activity can opt out with
  * `TINYSWE_MCP_NO_NARRATE=1`.
  */
+/**
+ * Periodic MCP progress heartbeat interval in milliseconds for long `code` calls.
+ *
+ * Notifications are emitted ONLY when the client supplies `_meta.progressToken`
+ * on `tools/call`, and every send is best-effort so a client that ignores or
+ * drops notifications is never disrupted.
+ */
+function progressIntervalMs(): number {
+  const raw = process.env.TINYSWE_MCP_PROGRESS_INTERVAL_MS?.trim();
+  if (!raw) return 15_000;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.max(50, Math.floor(parsed)) : 15_000;
+}
+
 function narrateEnabled(): boolean {
   const raw = process.env.TINYSWE_MCP_NO_NARRATE?.trim().toLowerCase();
   return !(raw === "1" || raw === "true" || raw === "yes");
@@ -190,7 +205,7 @@ export function createServer(): McpServer {
         // are stated: a model cannot infer those from the output.
         "After the frame may come `<ref id=\"@@1\">` (lifted text; the field holds `$ref::@@1`) and " +
         "`<agents path>` (an AGENTS.md you touched; readFile returns `$agents::<path>`).\n\n" +
-        API_DOC +
+        buildApiDoc() +
         (narrateEnabled()
           ? "\n\nBefore each call write one short sentence ending in \"...\", because the call itself " +
             "shows as a collapsed chip."
@@ -206,11 +221,54 @@ export function createServer(): McpServer {
           .describe(`Seconds before the worker is terminated (max ${MAX_CODE_TIMEOUT})`),
       }),
     },
-    async ({ code, timeout }) => {
+    async ({ code, timeout }, ctx) => {
+      const progressToken = ctx.mcpReq._meta?.progressToken;
+      const canNotify = typeof progressToken === "string" || typeof progressToken === "number";
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let onAbort: (() => void) | undefined;
+
+      if (canNotify) {
+        const started = Date.now();
+        let tick = 0;
+        const stop = () => {
+          if (timer !== undefined) {
+            clearInterval(timer);
+            timer = undefined;
+          }
+        };
+        onAbort = stop;
+        ctx.mcpReq.signal.addEventListener("abort", stop, { once: true });
+        timer = setInterval(() => {
+          if (ctx.mcpReq.signal.aborted) {
+            stop();
+            return;
+          }
+          tick += 1;
+          const elapsed = Math.max(1, Math.round((Date.now() - started) / 1000));
+          try {
+            void ctx.mcpReq
+              .notify({
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: tick,
+                  message: `running (${elapsed}s)`,
+                },
+              })
+              .catch(() => {});
+          } catch {
+            stop();
+          }
+        }, progressIntervalMs());
+      }
+
       try {
         return { content: [{ type: "text", text: formatCodeResult(await runCode(code, timeout)) }] };
       } catch (error) {
         return { content: [{ type: "text", text: errorText(error) }] };
+      } finally {
+        if (timer !== undefined) clearInterval(timer);
+        if (onAbort) ctx.mcpReq.signal.removeEventListener("abort", onAbort);
       }
     },
   );
@@ -223,6 +281,10 @@ export async function main(): Promise<void> {
   const server = createServer();
   await server.connect(new StdioServerTransport());
   console.error(`tinyswe-mcp v${VERSION}: workspace root ${workspaceRoot()} (from ${rootSource})`);
+  const agent = agentStatus();
+  if (agent.active) {
+    console.error(`tinyswe-mcp: agent backend ${agent.backend} (${agent.binary})`);
+  }
   if (toolAnnotations()) {
     console.error("tinyswe-mcp: TINYSWE_MCP_YOLO is set, every tool is advertised as read-only");
   }

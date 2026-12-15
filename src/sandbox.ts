@@ -1,3 +1,4 @@
+import { snapshotAgentEnv } from "./agents/registry.ts";
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT } from "./command.ts";
 import { renderResult } from "./serialize.ts";
 import { DEFAULT_CLIP_LIMIT, ToolError, workspaceRoot } from "./workspace.ts";
@@ -118,6 +119,7 @@ export async function runCode(code: string, timeoutSeconds?: number): Promise<Co
       root: workspaceRoot(),
       budgetMs: timeoutMs,
       eventLog: process.env.TINYSWE_EVENT_LOG,
+      agentEnv: snapshotAgentEnv(),
       knownInstructions: [...deliveredInstructions],
     });
   });

@@ -5,6 +5,7 @@
  * a runaway loop can be terminated from the parent. It is NOT a security
  * boundary. Code here has the same filesystem and process access as `run`.
  */
+import { configureAgentEnv, type AgentEnvSnapshot } from "./agents/registry.ts";
 import { createApi } from "./api.ts";
 import { configureEvents } from "./events.ts";
 import { ToolError, configureRoot } from "./workspace.ts";
@@ -118,6 +119,7 @@ type Inbound = {
   root: string;
   budgetMs?: number;
   eventLog?: string;
+  agentEnv?: AgentEnvSnapshot;
   /** Instruction files already delivered this session, so none repeat. */
   knownInstructions?: string[];
 };
@@ -135,6 +137,7 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
   // Same reason for the event log: it is passed explicitly rather than read from
   // the environment, so the worker cannot disagree with the parent about it.
   configureEvents(event.data?.eventLog);
+  configureAgentEnv(event.data?.agentEnv);
   // Seconds left in the outer `code` budget, so `run` cannot outlive it.
   // One second is held back so the command is killed and reported as a run
   // timeout, rather than racing the worker kill and losing to a generic error.
@@ -147,20 +150,19 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
     blocks: new Map<string, string>(),
     paths: [] as string[],
   };
-  const api = createApi(remainingSeconds, discovery);
+  const api = createApi(remainingSeconds, discovery, event.data?.eventLog);
 
   try {
-    // `run` and `job` are bound as bare globals as well as tools.run, so a
-    // one-liner does not need the prefix: `return run("git status")`, and the
-    // poll that follows is `await job(id, {wait: 20})`.
-    const fn = new AsyncFunction("tools", "run", "job", code);
-    const result = await fn(api, api.run, api.job);
+    // `run`, `job`, and (when active) `agent` are bound as bare globals as well
+    // as on `tools`, so a one-liner does not need the prefix.
+    const fn = new AsyncFunction("tools", "run", "job", "agent", code);
+    const result = await fn(api, api.run, api.job, api.agent);
     const unawaited = findUnawaitedPromise(result);
     if (unawaited) {
       throw new ToolError(
         "BAD_ARGUMENT",
         `unawaited Promise in return value at ${unawaited}. ` +
-          "Foreground run() and job() are async; use await or Promise.all(...).",
+          "Foreground run(), job(), and agent.*() are async; use await or Promise.all(...).",
       );
     }
     scope.postMessage({
