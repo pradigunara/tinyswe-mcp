@@ -15,7 +15,7 @@ writeFileSync(`${ROOT}/notes.txt`, "alpha\nbeta\ngamma\nbeta\n");
 writeFileSync(`${ROOT}/sub/app.ts`, "const x = 1;\nconsole.log(x);\n");
 symlinkSync("/etc/passwd", `${ROOT}/escape_link`);
 
-const { runCommand, clampTimeout, DEFAULT_TIMEOUT, MAX_TIMEOUT } = await import("../src/command.ts");
+const { runCommand, runTempBase, clampTimeout, DEFAULT_TIMEOUT, MAX_TIMEOUT } = await import("../src/command.ts");
 const { editFile, glob, grep, listDir, readFile, writeFile } = await import("../src/tools.ts");
 const { runCode, formatCodeResult } = await import("../src/sandbox.ts");
 const { ToolError, configureRoot } = await import("../src/workspace.ts");
@@ -43,6 +43,22 @@ async function expectThrow(label: string, fn: () => unknown | Promise<unknown>, 
 }
 
 console.log("\n== run: no shell ==");
+{
+  const prevXdg = process.env.XDG_RUNTIME_DIR;
+  const fakeXdg = `${ROOT}/xdg-runtime`;
+  mkdirSync(fakeXdg, { recursive: true, mode: 0o700 });
+  try {
+    process.env.XDG_RUNTIME_DIR = fakeXdg;
+    check("runTempBase prefers owned XDG_RUNTIME_DIR", runTempBase() === fakeXdg, runTempBase());
+    process.env.XDG_RUNTIME_DIR = `${ROOT}/does-not-exist`;
+    check("runTempBase falls back when XDG_RUNTIME_DIR is missing", runTempBase() !== `${ROOT}/does-not-exist`, runTempBase());
+    delete process.env.XDG_RUNTIME_DIR;
+    check("runTempBase falls back to tmpdir when XDG_RUNTIME_DIR is unset", runTempBase().length > 0);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = prevXdg;
+  }
+}
 const echo = await runCommand("echo hello");
 check("runs a single command", echo.code === 0 && echo.output.includes("hello"), echo.output);
 check("reports argv", echo.argv.join(" ") === "echo hello", JSON.stringify(echo.argv));

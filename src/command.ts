@@ -1,4 +1,4 @@
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -366,6 +366,41 @@ export function groupLeaderPrefix(): string[] {
 }
 
 /**
+ * Preferred parent directory for foreground `run()` temp output files.
+ *
+ * Uses `$XDG_RUNTIME_DIR` when available and owned by the current user (a
+ * per-user `0o700` tmpfs on Linux, avoiding unnecessary SSD writes), falling
+ * back to `os.tmpdir()`.
+ */
+export function runTempBase(): string {
+  const uid = process.getuid?.();
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdg && existsSync(xdg)) {
+    try {
+      const st = lstatSync(xdg);
+      if (st.isDirectory() && (uid === undefined || st.uid === uid)) {
+        return xdg;
+      }
+    } catch {
+      // Fall through to os.tmpdir().
+    }
+  }
+  return tmpdir();
+}
+
+function createRunTempDir(): string {
+  const base = runTempBase();
+  try {
+    return mkdtempSync(path.join(base, "tinyswe-mcp-"));
+  } catch {
+    if (base !== tmpdir()) {
+      return mkdtempSync(path.join(tmpdir(), "tinyswe-mcp-"));
+    }
+    throw new ToolError("BAD_ARGUMENT", `cannot create temporary directory under ${base}`);
+  }
+}
+
+/**
  * Execute an already-validated argv with no shell, in a directory the caller has
  * already checked.
  *
@@ -401,7 +436,7 @@ export async function execArgv(
   },
 ): Promise<RunResult> {
   const timeoutMs = clampTimeout(options.timeout, options.cap) * 1000;
-  const dir = mkdtempSync(path.join(tmpdir(), "tinyswe-mcp-"));
+  const dir = createRunTempDir();
   const outFile = path.join(dir, "out");
   const fd = openSync(outFile, "w");
   const started = Date.now();
