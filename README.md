@@ -1295,5 +1295,8 @@ case runs in a child process, because the module resolves the workspace root at 
   remains the confinement boundary (`../sibling` stays allowed; escaping root stays blocked).
   Upfront nested `AGENTS.md` discovery runs automatically for `cwd`, and background job / agent
   stores stay workspace-root-scoped so runs started under a `cwd` remain pollable from any call.
+- `v0.13.1` moves foreground `run()` temporary output capture to prefer `$XDG_RUNTIME_DIR`
+  (a per-user `0700` tmpfs on Linux, matching background jobs and agent runs) before falling back to
+  `os.tmpdir()`, reducing unnecessary SSD writes for verbose commands.
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
