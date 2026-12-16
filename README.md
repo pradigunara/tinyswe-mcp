@@ -325,7 +325,9 @@ return await job(job.id, { wait: 30 });
 ```
 
 While it runs, `running` is `true`, `code` is `null`, and `output` is the tail of what it has written
-so far. The wait never runs past the end of the current call, so a short poll is safe. If the job is
+so far. The wait never runs past the end of the current call or the per-poll cap
+(`TINYSWE_MCP_MAX_JOB_WAIT`, default 45 seconds; `0` disables), so a poll returns cleanly before a
+remote client's call deadline. If the job is
 still running when the call returns, poll it again in the next call: the state lives in a private
 `0700` per-workspace directory under `$XDG_RUNTIME_DIR/tinyswe-mcp-jobs` (or
 `$TMPDIR/tinyswe-mcp-jobs-<uid>`), not memory in the server, so any later call reads it.
@@ -1298,5 +1300,14 @@ case runs in a child process, because the module resolves the workspace root at 
 - `v0.13.1` moves foreground `run()` temporary output capture to prefer `$XDG_RUNTIME_DIR`
   (a per-user `0700` tmpfs on Linux, matching background jobs and agent runs) before falling back to
   `os.tmpdir()`, reducing unnecessary SSD writes for verbose commands.
+- `v0.14.0` addresses five agent-ergonomics papercuts: `init` resets prior session nested
+  `AGENTS.md` tracking so long-lived servers re-deliver nested instructions on first touch in new
+  chats; `job(id, { wait })` enforces a per-poll ceiling (`TINYSWE_MCP_MAX_JOB_WAIT`, default 45s;
+  `0` disables) so polls return `{ running: true }` cleanly before client-side deadlines; `grep`
+  adds a global `maxMatches` cap (up to 500, including `filesOnly: true`); `renderResult` water-fills
+  `maxChars` across the JSON body and lifted `<ref>` blocks together so noisy inline results stop
+  starving sibling `readFile` blocks; and `editFile` accepts a single `{ old, new, replaceAll? }`
+  object alongside `(path, old, new)` and `edits[]` (with an `inputs`/`String.raw` escaping reminder
+  in `buildApiDoc()`).
 - The MCP TypeScript SDK v2 is `@modelcontextprotocol/server` (2.4.x) with `McpServer` and
   `registerTool`. v1 examples that import `@modelcontextprotocol/sdk` will not apply.
