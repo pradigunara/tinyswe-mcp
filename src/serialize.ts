@@ -244,20 +244,19 @@ function frame(meta: FrameMeta, format: string, body: string, blocks: Block[], m
     0,
   );
   const overhead = open.length + close.length + refWrappers;
-  const minRefBudget = blocks.length * 160;
-  let fittedBody = body;
-  if (overhead + body.length + minRefBudget > maxChars) {
-    const bodyCap = Math.max(200, Math.floor((maxChars - overhead) / 2) - 40);
-    if (body.length > bodyCap) fittedBody = clip(body, bodyCap);
-  }
-
-  const refBudget = Math.max(blocks.length * 80, maxChars - overhead - fittedBody.length);
+  // Water-fill across the JSON body AND every lifted `<ref>` block together.
+  // Small metadata bodies keep their full text untouched; a giant inline payload
+  // (e.g. a noisy grep with context) shares the budget fairly instead of starving
+  // sibling `readFile` `<ref>` blocks down to a handful of lines.
+  const totalBudget = Math.max((blocks.length + 1) * 80, maxChars - overhead);
   const caps = allocateBudgets(
-    blocks.map((block) => block.text.length),
-    refBudget,
+    [body.length, ...blocks.map((block) => block.text.length)],
+    totalBudget,
   );
+  const bodyCap = caps[0]!;
+  const fittedBody = body.length <= bodyCap ? body : clip(body, Math.max(40, bodyCap - 72));
   const fittedBlocks = blocks.map((block, index) => {
-    const cap = caps[index]!;
+    const cap = caps[index + 1]!;
     if (block.text.length <= cap) return block;
     // Reserve room for clip's elision marker (including optional line range) so total stays within budget.
     return { id: block.id, text: clip(block.text, Math.max(40, cap - 72)) };

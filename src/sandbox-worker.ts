@@ -122,6 +122,7 @@ type Inbound = {
   budgetMs?: number;
   eventLog?: string;
   agentEnv?: AgentEnvSnapshot;
+  maxJobWait?: number;
   inputs?: Record<string, string>;
   /** Instruction files already delivered this session, so none repeat. */
   knownInstructions?: string[];
@@ -165,7 +166,7 @@ scope.onmessage = async (event: MessageEvent<Inbound>) => {
         // Discovery never fails the call.
       }
     }
-    const api = createApi(remainingSeconds, discovery, event.data?.eventLog);
+    const api = createApi(remainingSeconds, discovery, event.data?.eventLog, event.data?.maxJobWait);
     // `run`, `job`, (when active) `agent`, and `inputs` are bound as bare globals.
     const inputs: Record<string, string> = event.data?.inputs ? { ...event.data.inputs } : {};
     const fn = new AsyncFunction("tools", "run", "job", "agent", "inputs", code);

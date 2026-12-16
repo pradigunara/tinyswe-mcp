@@ -221,6 +221,37 @@ check(
 check("water-filling leaves the short ref unclipped", clippedMulti.text.includes("s\n".repeat(120)));
 check("clipped multi-ref respects the total budget", clippedMulti.text.length <= 6_200, `len=${clippedMulti.text.length}`);
 
+// A huge inline JSON body (e.g. noisy grep with context) must share the budget
+// with lifted `<ref>` blocks instead of starving sibling readFile results.
+const hugeBodyPlusRefs = renderResult(
+  {
+    grep: Array.from({ length: 120 }, (_, i) => ({
+      path: `src/file-${i}.ts`,
+      line: i + 1,
+      text: `match ${i} ${"z".repeat(80)}`,
+      before: [`ctx-a-${i} ${"p".repeat(40)}`],
+      after: [`ctx-b-${i} ${"q".repeat(40)}`],
+    })),
+    readA: Array.from({ length: 40 }, (_, i) => `READ_A_LINE_${i + 1}: ${"a".repeat(30)}`).join("\n"),
+    readB: Array.from({ length: 40 }, (_, i) => `READ_B_LINE_${i + 1}: ${"b".repeat(30)}`).join("\n"),
+  },
+  { ok: true, ms: 9 },
+  { maxChars: 12_000 },
+);
+check(
+  "huge inline body does not starve lifted readFile refs",
+  hugeBodyPlusRefs.text.includes("READ_A_LINE_20:") &&
+    hugeBodyPlusRefs.text.includes("READ_A_LINE_40:") &&
+    hugeBodyPlusRefs.text.includes("READ_B_LINE_20:") &&
+    hugeBodyPlusRefs.text.includes("READ_B_LINE_40:"),
+  `len=${hugeBodyPlusRefs.text.length}`,
+);
+check(
+  "huge inline body is clipped to stay within maxChars",
+  hugeBodyPlusRefs.text.includes("chars elided") && hugeBodyPlusRefs.text.length <= 12_200,
+  `len=${hugeBodyPlusRefs.text.length}`,
+);
+
 console.log("\n== every result is framed, with call metadata on the tag ==");
 const tiny = renderResult({ path: "a.ts", bytes: 7 });
 check("a small result is framed", tiny.framed, String(tiny.framed));

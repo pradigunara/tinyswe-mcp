@@ -373,7 +373,7 @@ function applyOneHunk(
   return { updated, replaced, startLine, endLine };
 }
 
-export function editFile(input: string, edits: EditHunk[]): EditResult;
+export function editFile(input: string, edits: EditHunk | EditHunk[]): EditResult;
 export function editFile(
   input: string,
   oldString: string,
@@ -382,7 +382,7 @@ export function editFile(
 ): EditResult;
 export function editFile(
   input: string,
-  oldOrEdits: string | EditHunk[],
+  oldOrEdits: string | EditHunk | EditHunk[],
   newString?: string,
   options: { replaceAll?: boolean } = {},
 ): EditResult {
@@ -434,8 +434,26 @@ export function editFile(
     return { path: relative(target), replaced: totalReplaced, startLine: minStart, endLine: maxEnd };
   }
 
+  if (typeof oldOrEdits === "object" && oldOrEdits !== null) {
+    if (typeof oldOrEdits.old !== "string" || typeof oldOrEdits.new !== "string") {
+      throw new ToolError("BAD_ARGUMENT", "edit must be { old: string, new: string, replaceAll?: boolean }");
+    }
+    const text = readFileSync(target, "utf8");
+    const result = applyOneHunk(text, input, oldOrEdits.old, oldOrEdits.new, oldOrEdits.replaceAll === true);
+    writeFileSync(target, result.updated, "utf8");
+    return {
+      path: relative(target),
+      replaced: result.replaced,
+      startLine: result.startLine,
+      endLine: result.endLine,
+    };
+  }
+
   if (typeof oldOrEdits !== "string" || typeof newString !== "string") {
-    throw new ToolError("BAD_ARGUMENT", "editFile expects (path, old, new, options?) or (path, edits[])");
+    throw new ToolError(
+      "BAD_ARGUMENT",
+      "editFile expects (path, old, new, options?), (path, { old, new, replaceAll? }), or (path, edits[])",
+    );
   }
   const text = readFileSync(target, "utf8");
   const result = applyOneHunk(text, input, oldOrEdits, newString, options.replaceAll === true);
@@ -566,6 +584,8 @@ export type GrepOptions = {
   context?: number;
   /** Cap matches collected per file (like `rg -m`). */
   maxPerFile?: number;
+  /** Cap total matches (or matching paths with filesOnly:true) across all files (default/max 500). */
+  maxMatches?: number;
   /** Return matching file paths only (like `rg -l`). */
   filesOnly?: boolean;
 };
@@ -584,6 +604,10 @@ export function grep(pattern: string, options: GrepOptions = {}): GrepResult | G
     options.maxPerFile === undefined
       ? Number.POSITIVE_INFINITY
       : Math.max(1, Math.floor(options.maxPerFile));
+  const maxMatches =
+    options.maxMatches === undefined
+      ? MAX_GREP_HITS
+      : Math.max(1, Math.min(Math.floor(options.maxMatches), MAX_GREP_HITS));
   const filesOnly = options.filesOnly === true;
 
   /**
@@ -631,7 +655,7 @@ export function grep(pattern: string, options: GrepOptions = {}): GrepResult | G
     for (let index = 0; index < lines.length; index += 1) {
       if (!regex.test(lines[index] ?? "")) continue;
       if (filesOnly) {
-        if (matchingPaths.length >= MAX_GREP_HITS) {
+        if (matchingPaths.length >= maxMatches) {
           truncated = true;
           return false;
         }
@@ -639,7 +663,7 @@ export function grep(pattern: string, options: GrepOptions = {}): GrepResult | G
         matchingPaths.push(displayPath);
         return true;
       }
-      if (hits.length >= MAX_GREP_HITS) {
+      if (hits.length >= maxMatches) {
         truncated = true;
         return false;
       }

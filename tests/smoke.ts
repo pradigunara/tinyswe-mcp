@@ -241,6 +241,17 @@ console.log(`[discovery still delivers on listDir] ${discovered.includes('path="
 if (!discovered.includes('path="other/AGENTS.md"')) {
   throw new Error("discovery stopped delivering the file");
 }
+// Calling `init` again starts a fresh logical session on a long-lived server,
+// so previously delivered nested AGENTS.md files are re-delivered on next touch.
+await call("init", {});
+const rediscovered = await call("code", {
+  cwd: "other",
+  code: `return tools.listDir().entries.length;`,
+});
+console.log(`[init resets nested discovery across sessions] ${rediscovered.includes('path="other/AGENTS.md"') ? "yes" : "NO"}`);
+if (!rediscovered.includes('path="other/AGENTS.md"')) {
+  throw new Error("re-running init did not reset nested AGENTS.md discovery");
+}
 
 async function call(name: string, toolArgs: Record<string, unknown>): Promise<string> {
   const result = await client.callTool({ name, arguments: toolArgs });

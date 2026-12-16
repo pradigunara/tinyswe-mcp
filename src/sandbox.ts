@@ -1,5 +1,6 @@
 import { snapshotAgentEnv } from "./agents/registry.ts";
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT } from "./command.ts";
+import { maxJobWait } from "./jobs.ts";
 import { renderResult } from "./serialize.ts";
 import { DEFAULT_CLIP_LIMIT, ToolError, workspaceRoot } from "./workspace.ts";
 
@@ -32,9 +33,22 @@ export type CodeResult = {
  */
 const deliveredInstructions = new Set<string>();
 
-/** Mark files as delivered without showing them again, e.g. after `init`. */
+/** Mark files as delivered without showing them again. */
 export function rememberInstructions(paths: string[]): void {
   for (const file of paths) deliveredInstructions.add(file);
+}
+
+/**
+ * Reset delivered instruction tracking for a new session (called by `init`),
+ * keeping only the files `init` just delivered.
+ *
+ * A long-lived MCP server (e.g. behind a remote gateway) serves multiple chats
+ * over one process lifetime; without resetting on `init`, nested AGENTS.md files
+ * delivered in an earlier chat would be silently skipped in later sessions.
+ */
+export function resetInstructions(paths: string[] = []): void {
+  deliveredInstructions.clear();
+  rememberInstructions(paths);
 }
 
 /** What the worker sends back: a CodeResult plus the paths it just discovered. */
@@ -126,6 +140,7 @@ export async function runCode(
       budgetMs: timeoutMs,
       eventLog: process.env.TINYSWE_MCP_EVENT_LOG?.trim() || process.env.TINYSWE_EVENT_LOG?.trim() || undefined,
       agentEnv: snapshotAgentEnv(),
+      maxJobWait: maxJobWait(),
       inputs,
       knownInstructions: [...deliveredInstructions],
     });

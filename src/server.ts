@@ -8,7 +8,7 @@ import { agentStatus } from "./agents.ts";
 import { buildApiDoc } from "./api.ts";
 import { formatRun } from "./command.ts";
 import { renderInit } from "./instructions.ts";
-import { DEFAULT_CODE_TIMEOUT, MAX_CODE_TIMEOUT, formatCodeResult, rememberInstructions, runCode } from "./sandbox.ts";
+import { DEFAULT_CODE_TIMEOUT, MAX_CODE_TIMEOUT, formatCodeResult, resetInstructions, runCode } from "./sandbox.ts";
 import { renderResult } from "./serialize.ts";
 import { listSkills, loadSkill, readSkillFile, runSkillScript } from "./skills.ts";
 import { ToolError, assertUsableRoot, rootSource, workspaceRoot } from "./workspace.ts";
@@ -132,8 +132,8 @@ export function createServer(): McpServer {
     async () => {
       try {
         const { text, paths } = await renderInit();
-        // `init` already showed these, so a later read must not repeat them.
-        rememberInstructions(paths);
+        // Reset prior session's nested instruction tracking and record what `init` just showed.
+        resetInstructions(paths);
         return { content: [{ type: "text", text }] };
       } catch (error) {
         return { content: [{ type: "text", text: errorText(error) }] };

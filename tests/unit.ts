@@ -590,6 +590,18 @@ console.log("\n== agent ergonomics ==");
   ]);
   check("atomic batch editFile applies all hunks", okBatch.replaced === 2 && okBatch.startLine === 1 && okBatch.endLine === 5, JSON.stringify(okBatch));
 
+  const okObj = editFile("multi.ts", { old: "const b = 2;", new: "const b = 22;" });
+  check("editFile accepts a single { old, new } object", okObj.replaced === 1 && readFile("multi.ts").content.includes("const b = 22;"), JSON.stringify(okObj));
+  const okObjAll = editFile("multi.ts", { old: "const dup = 0;", new: "const dup = 7;", replaceAll: true });
+  check("single-object editFile honors replaceAll", okObjAll.replaced === 2, JSON.stringify(okObjAll));
+  editFile("multi.ts", { old: "const dup = 7;", new: "const dup = 0;", replaceAll: true });
+  editFile("multi.ts", { old: "const b = 22;", new: "const b = 2;" });
+  await expectThrow(
+    "single-object editFile rejects malformed object",
+    () => editFile("multi.ts", { old: "x" } as unknown as { old: string; new: string }),
+    "BAD_ARGUMENT",
+  );
+
   const beforeFail = readFile("multi.ts").content;
   let batchErr = "";
   try {
@@ -639,6 +651,25 @@ console.log("\n== agent ergonomics ==");
 
   const capped = grep("needle", { path: gdir, maxPerFile: 1 });
   check("grep maxPerFile caps hits per file", capped.matches.length === 2, JSON.stringify(capped.matches));
+
+  const maxTotal = grep("needle", { path: gdir, maxMatches: 2 });
+  check(
+    "grep maxMatches caps total hits and marks truncated",
+    maxTotal.matches.length === 2 && maxTotal.truncated === true,
+    JSON.stringify(maxTotal),
+  );
+  const exactTotal = grep("needle", { path: gdir, maxMatches: 4 });
+  check(
+    "grep maxMatches does not mark truncated when all matches fit",
+    exactTotal.matches.length === 4 && exactTotal.truncated === false,
+    JSON.stringify(exactTotal),
+  );
+  const filesOnlyCapped = grep("needle", { path: gdir, filesOnly: true, maxMatches: 1 });
+  check(
+    "grep maxMatches caps filesOnly paths and marks truncated",
+    filesOnlyCapped.paths.length === 1 && filesOnlyCapped.truncated === true,
+    JSON.stringify(filesOnlyCapped),
+  );
 
   const filesOnly = grep("needle", { path: gdir, filesOnly: true });
   check("grep filesOnly returns matching paths only", filesOnly.paths.length === 2 && filesOnly.paths.every((p) => p.endsWith(".ts")), JSON.stringify(filesOnly));
@@ -753,6 +784,28 @@ console.log("\n== background jobs ==");
     short.ok && short.timedOut === false,
     JSON.stringify(short.error ?? short.result),
   );
+
+  // Per-poll cap (TINYSWE_MCP_MAX_JOB_WAIT) returns { running: true } cleanly even
+  // when the outer code call has a long timeout and the caller asks for a longer wait.
+  const prevMaxWait = process.env.TINYSWE_MCP_MAX_JOB_WAIT;
+  process.env.TINYSWE_MCP_MAX_JOB_WAIT = "1";
+  try {
+    const capStart = Date.now();
+    const cappedPoll = await runCode(
+      `const j = run("sleep 5", { background: true }); const state = await job(j.id, { wait: 30 }); await job(j.id, { kill: true }); return state;`,
+      30,
+    );
+    const elapsed = Date.now() - capStart;
+    const cappedState = cappedPoll.result as { running?: boolean; code?: number | null } | undefined;
+    check(
+      "TINYSWE_MCP_MAX_JOB_WAIT caps a single job poll before the call budget",
+      cappedPoll.ok && cappedState?.running === true && cappedState?.code === null && elapsed < 3500,
+      `elapsed=${elapsed}ms result=${JSON.stringify(cappedPoll.result ?? cappedPoll.error)}`,
+    );
+  } finally {
+    if (prevMaxWait === undefined) delete process.env.TINYSWE_MCP_MAX_JOB_WAIT;
+    else process.env.TINYSWE_MCP_MAX_JOB_WAIT = prevMaxWait;
+  }
 
   const output = await runCode(
     `const j = await run("echo job-hello", { background: true }); return await job(j.id, { wait: 10 });`,
@@ -881,6 +934,9 @@ console.log("\n== background jobs ==");
   check("documents the background option", API_DOC.includes("background: true"));
   check("documents foreground run and job as async Promises", API_DOC.includes("Promise<{ code: number") && API_DOC.includes("Promise<{ id: string"));
   check("tells the model never to ask the user to check", API_DOC.includes("Never ask the user to check"));
+  check("documents grep maxMatches", API_DOC.includes("maxMatches"));
+  check("documents escaping hint on writeFile/editFile", API_DOC.includes("String.raw"));
+  check("documents job per-call wait cap", API_DOC.includes("max 45s/call"));
 }
 
 console.log(`\n${failures === 0 ? "ALL PASSED" : `${failures} FAILURE(S)`}`);

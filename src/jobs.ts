@@ -81,7 +81,27 @@ const MAX_AGE_MS = 12 * 60 * 60 * 1000;
  * client with a 30s cap still gets an answer rather than a cut-off call. A caller
  * that wants to wait longer says so; the wait is always clamped to the call.
  */
-const DEFAULT_WAIT = 30;
+export const DEFAULT_WAIT = 30;
+
+/**
+ * Maximum seconds one `job(id, { wait })` poll may block before returning
+ * `{ running: true }` cleanly.
+ *
+ * Remote MCP clients/gateways often abort tool calls around ~60s even when the
+ * outer `TINYSWE_MCP_TIMEOUT` is much higher. Capping a single poll avoids
+ * client-side `DEADLINE_EXCEEDED` errors that lose the job handle and output.
+ * Configurable via `TINYSWE_MCP_MAX_JOB_WAIT` (seconds; `0` disables the cap).
+ */
+export const DEFAULT_MAX_JOB_WAIT = 45;
+
+export function maxJobWait(raw: string | undefined = process.env.TINYSWE_MCP_MAX_JOB_WAIT): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return DEFAULT_MAX_JOB_WAIT;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return DEFAULT_MAX_JOB_WAIT;
+  if (parsed <= 0) return Number.POSITIVE_INFINITY;
+  return Math.max(1, Math.floor(parsed));
+}
 const TAIL_BYTES = 40_000;
 
 export type JobHandle = { id: string; pid: number; running: true };
@@ -404,6 +424,7 @@ export async function readJob(
   id: string,
   waitSeconds?: number,
   capSeconds?: number,
+  maxWaitSeconds: number = maxJobWait(),
 ): Promise<JobState> {
   const dir = jobDir(id);
   if (!existsSync(dir)) throw new ToolError("NOT_FOUND", `no such job: ${id}`);
@@ -411,11 +432,11 @@ export async function readJob(
   const meta = readMeta(dir);
   const started = meta.started ?? Date.now();
 
-  const requested = Math.max(0, waitSeconds ?? DEFAULT_WAIT);
-  // Never wait past the end of the call: the worker is killed there, and a killed
-  // poll loses the answer even though the job is fine.
+  const requested = Math.max(0, waitSeconds ?? Math.min(DEFAULT_WAIT, maxWaitSeconds));
+  // Never wait past the end of the call or the per-poll ceiling: a client or
+  // worker timeout loses the answer even though the background job is still fine.
   const ceiling = capSeconds === undefined ? requested : Math.max(0, capSeconds - 2);
-  const deadline = Date.now() + Math.min(requested, ceiling) * 1000;
+  const deadline = Date.now() + Math.min(requested, ceiling, maxWaitSeconds) * 1000;
 
   for (;;) {
     const state = snapshot(id, dir, started);

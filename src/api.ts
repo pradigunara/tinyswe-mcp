@@ -5,7 +5,7 @@ import type { AgentRunOptions } from "./agents/types.ts";
 import { DEFAULT_TIMEOUT, MAX_TIMEOUT, runCommand } from "./command.ts";
 import { emit } from "./events.ts";
 import { discoverInstructions } from "./instructions.ts";
-import { killJob, listJobs, readJob, startBackground } from "./jobs.ts";
+import { DEFAULT_WAIT, killJob, listJobs, maxJobWait, readJob, startBackground } from "./jobs.ts";
 import { editFile, glob, grep, listDir, readFile, writeFile, type EditHunk, type GrepOptions } from "./tools.ts";
 import { confine, relativeToRoot, workspaceCwd, workspaceRoot } from "./workspace.ts";
 
@@ -190,6 +190,7 @@ export function createApi(
   remainingSeconds?: () => number,
   discovery?: Discovery,
   eventLog?: string,
+  maxJobWaitSeconds?: number,
 ) {
   const run = (
     command: string | string[],
@@ -290,7 +291,7 @@ export function createApi(
     },
     editFile: (
       input: string,
-      oldOrEdits: string | EditHunk[],
+      oldOrEdits: string | EditHunk | EditHunk[],
       newString?: string,
       options: { replaceAll?: boolean } = {},
     ) => {
@@ -299,9 +300,9 @@ export function createApi(
         "editFile",
         input,
         () =>
-          Array.isArray(oldOrEdits)
-            ? editFile(input, oldOrEdits)
-            : editFile(input, oldOrEdits, newString as string, options),
+          typeof oldOrEdits === "string"
+            ? editFile(input, oldOrEdits, newString as string, options)
+            : editFile(input, oldOrEdits),
         discovery,
         dirOf(input),
       );
@@ -329,7 +330,7 @@ export function createApi(
     job: (id?: string, options: { wait?: number; kill?: boolean } = {}) => {
       if (id === undefined) return timed("job", "list", async () => listJobs());
       if (options.kill === true) return timed("job", `kill ${id}`, () => killJob(id));
-      return timed("job", id, () => readJob(id, options.wait, remainingSeconds?.()));
+      return timed("job", id, () => readJob(id, options.wait, remainingSeconds?.(), maxJobWaitSeconds));
     },
     ...(agentStatus().active
       ? {
@@ -411,6 +412,9 @@ export function buildApiDoc(includeAgent?: boolean): string {
   const globalsLine = withAgent
     ? "Paths are relative to `cwd` (default: workspace root). `run`, `job`, `agent`, and `inputs` are also bare globals."
     : "Paths are relative to `cwd` (default: workspace root). `run`, `job`, and `inputs` are also bare globals.";
+  const jobWaitCap = maxJobWait();
+  const defaultJobWait = Math.min(DEFAULT_WAIT, jobWaitCap);
+  const jobCapNote = Number.isFinite(jobWaitCap) ? `, max ${jobWaitCap}s/call` : "";
 
   return `${globalsLine}
 
@@ -426,11 +430,13 @@ declare const tools: {
     { path: string; startLine: number; content: string; totalLines: number };
   listDir(path?: string):
     { path: string; entries: { name: string; type: "dir" | "file"; size?: number }[]; truncated: boolean };
+  /** Use \`inputs\` or String.raw for content with backslashes, backticks, or \${. */
   writeFile(path: string, content: string): { path: string; bytes: number };
-  /** Single edit, or atomic multi-edit array (validates all hunks before writing once). */
+  /** Single edit, { old, new } object, or atomic multi-edit array (validates all hunks before
+   *  writing once). Use \`inputs\` or String.raw for snippets with backslashes, backticks, or \${. */
   editFile(path: string, old: string, new: string, o?: { replaceAll?: boolean }):
     { path: string; replaced: number; startLine: number; endLine: number };
-  editFile(path: string, edits: { old: string; new: string; replaceAll?: boolean }[]):
+  editFile(path: string, edits: { old: string; new: string; replaceAll?: boolean } | { old: string; new: string; replaceAll?: boolean }[]):
     { path: string; replaced: number; startLine: number; endLine: number };
   /** Standard glob: "*a*" is top level only, "**/*a*" is recursive. hint appears when the
    *  result is empty but a recursive pattern would match. all:true searches ignored files. */
@@ -439,10 +445,10 @@ declare const tools: {
   /** Smart case: all-lowercase matches any case, any uppercase is exact; ignoreCase forces it.
    *  glob follows rg -g (e.g. "*.ts", "!*.lock"). Skips lockfiles by default unless all:true or
    *  an include glob/file path is given. context (0-10) adds before/after arrays; maxPerFile caps
-   *  hits per file; filesOnly:true returns matching paths only. */
-  grep(pattern: string, o?: { path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean; context?: number; maxPerFile?: number }):
+   *  hits per file; maxMatches caps total hits (default/max 500); filesOnly:true returns paths only. */
+  grep(pattern: string, o?: { path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean; context?: number; maxPerFile?: number; maxMatches?: number }):
     { matches: { path: string; line: number; text: string; before?: string[]; after?: string[] }[]; truncated: boolean; ignored: boolean };
-  grep(pattern: string, o: { filesOnly: true; path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean }):
+  grep(pattern: string, o: { filesOnly: true; path?: string; glob?: string | string[]; ignoreCase?: boolean; fixed?: boolean; all?: boolean; maxMatches?: number }):
     { paths: string[]; truncated: boolean; ignored: boolean };
   /** One command, no shell: no pipes, chaining, redirection, or globbing. Pass string[] to
    *  skip quoting. Use cwd (not cd), env for per-command vars, input for stdin.
@@ -454,7 +460,7 @@ declare const tools: {
     { id: string; pid: number; running: true };
   /** Lists workspace background jobs (newest first) when called with no arguments. */
   job(): Promise<{ id: string; running: boolean; code: number | null; cwd: string; argv: string[]; ms: number }[]>;
-  /** Waits up to \`wait\` seconds (default 30, never past this call), or stops the job with kill:true.
+  /** Waits up to \`wait\` seconds (default ${defaultJobWait}${jobCapNote}, never past this call), or stops the job with kill:true.
    *  While it runs, code is null and output is what it has written so far. */
   job(id: string, o?: { wait?: number; kill?: boolean }):
     Promise<{ id: string; running: boolean; code: number | null; output: string; ms: number }>;${withAgent ? agentDoc(status.defaultWait, status.noPoll) : ""}
@@ -462,7 +468,7 @@ declare const tools: {
 
 truncated: partial result. ignored: .gitignore was applied.
 Long work: the client caps a call, so a build or server must outlive one.
-run(cmd, {background:true}), then job(id, {wait:30}); a later call with the same id keeps
+run(cmd, {background:true}), then job(id, {wait:${defaultJobWait}}); a later call with the same id keeps
 waiting. Never ask the user to check a process.`;
 }
 
